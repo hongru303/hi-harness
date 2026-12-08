@@ -11,6 +11,8 @@ import { SetupPage, SetupPrimaryLabel, SetupProgress } from './setup-frame.js';
 import { useEffect, useMemo, useState } from 'react';
 import type {
   AccountSessionView,
+  ChatProfile,
+  CodexInstallationStatus,
   RuntimeKind,
   RuntimeModel,
   RuntimeModelSelection,
@@ -26,7 +28,7 @@ import { usePluginUi } from '../plugins/plugin-ui.js';
 import { DecisionSettingsPanel } from '../settings/decisions/decision-settings.js';
 import { SettingsFormGroup, SettingsFormLabel } from '../settings/settings-form-row.js';
 import { UiSelect } from '../../ui/ui-select.js';
-import { desktopBridge } from '../../host/desktop-bridge.js';
+import { desktopBridge, desktopCodexBridge } from '../../host/desktop-bridge.js';
 import { notificationStatus, openNotificationPermissions } from '../../host/native-channels.js';
 import { modelKey } from '../models/model-catalog.js';
 import { desktopAgentName, t } from '../../i18n/locale.js';
@@ -150,18 +152,90 @@ function AccessConnections({ session }: { session: AccountSessionView }) {
   );
 }
 
+export function resolveSetupProfile(
+  profiles: readonly ChatProfile[],
+  mainRuntimeProfileId: string | undefined,
+  preferredProfile: string,
+  preferredKind?: RuntimeKind,
+) {
+  const ready = profiles.filter((p) => p.availability === 'ready');
+  const profileId = preferredProfile || (preferredKind ? undefined : mainRuntimeProfileId);
+  return profileId
+    ? profiles.find((p) => p.profileId === profileId)
+    : preferredKind
+      ? (ready[0] ?? profiles[0])
+      : (ready.find((p) => p.kind === 'codex') ?? ready[0]);
+}
+
+export async function prewarmSetupCodex({
+  access,
+  pendingRuntime,
+  hasBridge,
+  preferredKind,
+  preferredProfile,
+  codexStatus,
+  readModels,
+  isCurrent = () => true,
+  readCodexInstallation = (selectedOnly = false) => client.codexInstallation(selectedOnly),
+  readMainConversation = () => client.mainConversation(),
+  readProfiles = (kind?: RuntimeKind, desktopMain?: boolean | 'selection', profileId?: string) =>
+    client.profiles(kind, desktopMain, profileId),
+  startDesktopDefault = (retry: boolean) => client.startDesktopDefault(retry),
+}: {
+  access: boolean;
+  pendingRuntime?: boolean | undefined;
+  hasBridge: boolean;
+  preferredKind?: RuntimeKind | undefined;
+  preferredProfile: string;
+  codexStatus?: Promise<{ signedIn: boolean } | undefined> | undefined;
+  readModels: (revision: number) => Promise<unknown>;
+  isCurrent?: (() => boolean) | undefined;
+  readCodexInstallation?: (
+    selectedOnly?: boolean,
+  ) => Promise<Pick<CodexInstallationStatus, 'currentVersion' | 'loginStatus'>>;
+  readMainConversation?: () => Promise<{ runtimeProfileId?: string | undefined }>;
+  readProfiles?: typeof client.profiles;
+  startDesktopDefault?: (retry: boolean) => Promise<unknown>;
+}): Promise<boolean> {
+  if (!access || pendingRuntime || !hasBridge) return false;
+  if (preferredKind && preferredKind !== 'codex' && !preferredProfile) return false;
+  const signedIn = await (codexStatus
+    ? codexStatus.then((status) => status?.signedIn)
+    : readCodexInstallation(true).then(
+        (status) =>
+          !!status.currentVersion &&
+          status.loginStatus !== 'unknown' &&
+          status.loginStatus !== 'signedOut',
+      ));
+  if (!isCurrent() || !signedIn) return false;
+  const [main, profiles] = await Promise.all([
+    readMainConversation(),
+    readProfiles(preferredKind, 'selection', preferredProfile || undefined),
+  ]);
+  if (!isCurrent()) return false;
+  const target = resolveSetupProfile(
+    profiles,
+    main.runtimeProfileId,
+    preferredProfile,
+    preferredKind,
+  );
+  if (target?.kind !== 'codex' || target.profileId !== 'codex') return false;
+  void startDesktopDefault(false).catch(() => {});
+  void readModels(0).catch(() => {});
+  return true;
+}
+
 async function readSetupModels(preferredProfile: string, preferredKind?: RuntimeKind) {
   const [main, profiles] = await Promise.all([
     client.mainConversation(),
     client.profiles(preferredKind, true, preferredProfile || undefined),
   ]);
-  const ready = profiles.filter((p) => p.availability === 'ready');
-  const profileId = preferredProfile || (preferredKind ? undefined : main.runtimeProfileId);
-  const profile = profileId
-    ? profiles.find((p) => p.profileId === profileId)
-    : preferredKind
-      ? (ready[0] ?? profiles[0])
-      : (ready.find((p) => p.kind === 'codex') ?? ready[0]);
+  const profile = resolveSetupProfile(
+    profiles,
+    main.runtimeProfileId,
+    preferredProfile,
+    preferredKind,
+  );
   if (!profile) throw Error();
   const models = (await client.models(profile.profileId)).filter((m) => m.available !== false);
   return { main, profile, models };
@@ -433,27 +507,23 @@ export function SetupAfterHarness({
     session.agent.agentId,
   ]);
   useEffect(() => {
-    if (!access || pendingRuntime || preferredKind !== 'codex' || !desktopBridge()) return;
+    if (!access || pendingRuntime || !desktopCodexBridge()) return;
+    if (preferredKind && preferredKind !== 'codex' && !preferredProfile) return;
     let current = true;
-    const login = codexStatus
-      ? codexStatus.then((status) => status?.signedIn)
-      : client
-          .codexInstallation(true)
-          .then(
-            (status) =>
-              !!status.currentVersion &&
-              status.loginStatus !== 'unknown' &&
-              status.loginStatus !== 'signedOut',
-          );
-    void login
-      .then((signedIn) => {
-        if (current && signedIn) return readModels(0);
-      })
-      .catch(() => {});
+    void prewarmSetupCodex({
+      access,
+      pendingRuntime,
+      hasBridge: true,
+      preferredKind,
+      preferredProfile,
+      codexStatus,
+      readModels,
+      isCurrent: () => current,
+    }).catch(() => {});
     return () => {
       current = false;
     };
-  }, [access, pendingRuntime, preferredKind, codexStatus, readModels]);
+  }, [access, pendingRuntime, preferredKind, preferredProfile, codexStatus, readModels]);
   const step = access ? 3 : 4;
   return (
     <SetupPage agentName={desktopAgentName(session.agent)} step={step} busy={modelsBusy}>

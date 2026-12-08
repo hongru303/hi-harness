@@ -1529,6 +1529,7 @@ export function createChannelHost(deps: ChannelHostDependencies): ChannelHost {
             const page = await deployment.applications(context, {
               applicationId: registration.applicationId,
             });
+            if (closed) return;
             const app = page.applications.find(
               (a) =>
                 a.applicationId === registration.applicationId &&
@@ -1542,6 +1543,7 @@ export function createChannelHost(deps: ChannelHostDependencies): ChannelHost {
             log.warn('channel.presentation.unavailable', { connectionId: id });
           }
         }
+        if (closed) return;
         if (
           saved?.value.state === 'connected' ||
           saved?.value.state === 'connecting' ||

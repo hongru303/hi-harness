@@ -12,41 +12,62 @@ import {
   stat,
   statfs,
   writeFile,
+  type FileHandle,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import lockfile from 'proper-lockfile';
 import type { LocalConfigReadOptions } from './api.js';
+import { openRegular } from './open-regular.js';
 import { installPrivateDirectory } from './private-install.js';
+
+function configSizeLimit(maxBytes = 1_048_576): number {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 16_777_216)
+    throw new Error('Invalid configuration size limit');
+  return maxBytes;
+}
+
+/** Read a regular UTF-8 file handle up to `limit` bytes without over-allocating on small files. */
+export async function readBoundedUtf8(
+  file: FileHandle,
+  limit: number,
+  initialStat?: Stats,
+): Promise<string> {
+  const info = initialStat ?? (await file.stat());
+  if (!info.isFile() || info.size > limit)
+    throw new Error('Configuration must be a regular file within size limit');
+  let bytes = Buffer.allocUnsafe(Math.min(Math.max(info.size, 0) + 1, limit + 1));
+  let length = 0;
+  while (true) {
+    if (length === bytes.length) {
+      if (bytes.length > limit) break;
+      const grown = Buffer.allocUnsafe(Math.min(bytes.length * 2, limit + 1));
+      bytes.copy(grown, 0, 0, length);
+      bytes = grown;
+    }
+    const result = await file.read(bytes, length, bytes.length - length, length);
+    if (!result.bytesRead) break;
+    length += result.bytesRead;
+  }
+  if (length > limit) throw new Error('Configuration exceeds size limit');
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
+}
 
 /** Trusted startup configuration, never a client-supplied path. No config content in errors. */
 export async function readLocalConfigText(
   filename: string,
   options: LocalConfigReadOptions = {},
 ): Promise<string | undefined> {
-  const limit = options.maxBytes ?? 1_048_576;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16_777_216)
-    throw new Error('Invalid configuration size limit');
+  const limit = configSizeLimit(options.maxBytes);
   const file = await open(filename, constants.O_RDONLY | constants.O_NONBLOCK).catch(
     (error: NodeJS.ErrnoException) => {
       if (options.optional && error.code === 'ENOENT') return undefined;
-      throw new Error('Cannot open local configuration file');
+      throw new Error('Cannot open local configuration file', { cause: error.code });
     },
   );
   if (!file) return undefined;
   try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size > limit)
-      throw new Error('Configuration must be a regular file within size limit');
-    const bytes = Buffer.alloc(limit + 1);
-    let length = 0;
-    while (length < bytes.length) {
-      const result = await file.read(bytes, length, bytes.length - length, length);
-      if (!result.bytesRead) break;
-      length += result.bytesRead;
-    }
-    if (length > limit) throw new Error('Configuration exceeds size limit');
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
+    return await readBoundedUtf8(file, limit);
   } finally {
     await file.close();
   }
@@ -690,6 +711,58 @@ async function noLinks(source: string): Promise<boolean> {
 export async function removeDirectory(directory: string): Promise<void> {
   requireAbsolute(directory);
   await rm(directory, { recursive: true, force: true });
+}
+
+/** Direct entry names in a directory (sorted); a missing directory returns none, all other I/O errors rethrow. */
+export async function listDirectEntries(directory: string): Promise<string[]> {
+  requireAbsolute(directory);
+  try {
+    return (await readdir(directory)).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export type DirectRegularTextReadResult =
+  | { status: 'ok'; text: string }
+  | { status: 'missing' }
+  | { status: 'not_regular' };
+
+/**
+ * Open and read a regular UTF-8 file directly without following symbolic links.
+ * Maps missing files to `missing` and symlinks/non-regular entries to `not_regular`,
+ * while rethrowing transient I/O errors and permanent size/UTF-8 invalidity.
+ */
+export async function readDirectRegularTextFile(
+  filename: string,
+  options: { maxBytes?: number } = {},
+): Promise<DirectRegularTextReadResult> {
+  const limit = configSizeLimit(options.maxBytes);
+  let file: FileHandle;
+  try {
+    file = await openRegular(filename);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (
+      code === 'ELOOP' ||
+      code === 'EISDIR' ||
+      code === 'ENXIO' ||
+      (error instanceof Error &&
+        (error.message === 'file_not_regular' || error.message === 'file_changed'))
+    ) {
+      return { status: 'not_regular' };
+    }
+    throw error;
+  }
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) return { status: 'not_regular' };
+    return { status: 'ok', text: await readBoundedUtf8(file, limit, info) };
+  } finally {
+    await file.close();
+  }
 }
 
 /** Direct regular filenames, skipping symlinks. Used for application crash reports. */

@@ -92,11 +92,36 @@ type AgentScan = {
   detectionDone: boolean;
   codexDone: boolean;
 };
-function beginAgentScan(key: string, native: boolean): AgentScan {
-  const catalog = runtimeKinds.map((kind) => ({ kind, read: client.profiles(kind, 'selection') }));
-  const detection = client.harnessInstallations();
+export function scanSelectionProfiles(
+  readProfiles: typeof client.profiles = (...args) => client.profiles(...args),
+): { kind: RuntimeKind; read: ReturnType<typeof client.profiles> }[] {
+  const allProfiles = readProfiles(undefined, 'selection');
+  return runtimeKinds.map((kind) => ({
+    kind,
+    read: allProfiles.then(
+      (items) => items.filter((item) => item.kind === kind),
+      () =>
+        readProfiles(kind, 'selection').then((items) => items.filter((item) => item.kind === kind)),
+    ),
+  }));
+}
+
+export function beginAgentScan(
+  key: string,
+  native: boolean,
+  deps: {
+    readProfiles?: typeof client.profiles;
+    readInstallations?: typeof client.harnessInstallations;
+    readCodexStatus?: typeof onboardingCodexStatus;
+  } = {},
+): AgentScan {
+  const readProfiles = deps.readProfiles ?? ((...args) => client.profiles(...args));
+  const readInstallations = deps.readInstallations ?? (() => client.harnessInstallations());
+  const readCodexStatus = deps.readCodexStatus ?? onboardingCodexStatus;
+  const catalog = scanSelectionProfiles(readProfiles);
+  const detection = readInstallations();
   const codex = native
-    ? onboardingCodexStatus().catch(async (error) => {
+    ? readCodexStatus().catch(async (error) => {
         if (!(await detection).canManage) return undefined;
         throw error;
       })
@@ -333,6 +358,43 @@ function AccountStep({
   );
 }
 
+const prewarmedCodexIdentities = new Set<string>();
+
+export function maybePrewarmStep2Codex({
+  hasBridge,
+  identity,
+  codex,
+  codexAction,
+  selectedProfileId,
+  selectedProfileKind,
+  hasReadyCodex,
+  prewarmed = prewarmedCodexIdentities,
+  startDefault = (retry) => client.startDesktopDefault(retry),
+}: {
+  hasBridge: boolean;
+  identity: string | null | undefined;
+  codex: { state: 'ready' | 'missing' | 'failed' | 'login'; signedIn?: boolean } | undefined;
+  codexAction: string | undefined;
+  selectedProfileId?: string | undefined;
+  selectedProfileKind: RuntimeKind | undefined;
+  hasReadyCodex: boolean;
+  prewarmed?: Set<string>;
+  startDefault?: (retry: boolean) => Promise<unknown>;
+}): boolean {
+  if (!hasBridge) return false;
+  if (codex?.state !== 'ready' || codex.signedIn !== true) return false;
+  if (codexAction) return false;
+  const targetsCodex = selectedProfileKind
+    ? selectedProfileKind === 'codex' && selectedProfileId === 'codex'
+    : hasReadyCodex;
+  if (!targetsCodex) return false;
+  const key = identity ?? '';
+  if (prewarmed.has(key)) return false;
+  prewarmed.add(key);
+  void startDefault(false).catch(() => {});
+  return true;
+}
+
 function AgentSelection({
   agentName,
   initialProfile,
@@ -448,6 +510,33 @@ function AgentSelection({
         ? codexAction !== 'install' && item.kind === 'codex'
         : item.profileId === selection || item.kind === selection,
     )?.profileId ?? '';
+  const identity = desktopIdentity();
+  const hasDesktopBridge = Boolean(desktopCodexBridge());
+  const selectedProfile = selected
+    ? selectable.find((item) => item.profileId === selected)
+    : undefined;
+  const selectedProfileId = selectedProfile?.profileId;
+  const selectedProfileKind = selectedProfile?.kind;
+  const hasReadyCodex = ready.some((item) => item.kind === 'codex' && item.profileId === 'codex');
+  useEffect(() => {
+    maybePrewarmStep2Codex({
+      hasBridge: hasDesktopBridge,
+      identity,
+      codex,
+      codexAction,
+      selectedProfileId,
+      selectedProfileKind,
+      hasReadyCodex,
+    });
+  }, [
+    hasDesktopBridge,
+    identity,
+    codex,
+    codexAction,
+    selectedProfileId,
+    selectedProfileKind,
+    hasReadyCodex,
+  ]);
   function goBack() {
     if (busy || codexAction) return;
     onBack(selected || (typeof selection === 'string' ? selection : initialProfile));

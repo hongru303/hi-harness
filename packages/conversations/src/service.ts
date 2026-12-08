@@ -210,6 +210,23 @@ export function createConversationService(deps: ConversationDependencies): Conve
   let closed = false;
   let stopping = false;
   let dispatchPaused = false;
+  let startupHold: boolean | ((context: RequestContext, profileId: string | undefined) => boolean) =
+    false;
+  const currentStartupHold = () => startupHold;
+  const startupHeldLanes = new Set<string>();
+  let startupHoldEpoch = 0;
+  function clearStartupHeldLanes(lane?: string) {
+    startupHoldEpoch++;
+    if (lane) startupHeldLanes.delete(lane);
+    else startupHeldLanes.clear();
+  }
+  function clearScopeStartupHeldLanes(context: RequestContext) {
+    startupHoldEpoch++;
+    const prefix = key(context) + ':';
+    for (const lane of startupHeldLanes) {
+      if (lane.startsWith(prefix)) startupHeldLanes.delete(lane);
+    }
+  }
   const cursor = (state: ConversationRows) =>
     state.control.value.streamId + ':' + state.control.value.cursor;
   function observeQuery(context: RequestContext, message: MessageView, trigger?: RunTrigger) {
@@ -399,7 +416,8 @@ export function createConversationService(deps: ConversationDependencies): Conve
   ) {
     return transaction(context, operation, false);
   }
-  function wake(context: RequestContext) {
+  function wake(context: RequestContext, conversationId?: string) {
+    if (conversationId) clearStartupHeldLanes(key(context) + ':' + conversationId);
     contexts.set(key(context), structuredClone(context));
     tick();
   }
@@ -758,6 +776,31 @@ export function createConversationService(deps: ConversationDependencies): Conve
     if (expiry !== undefined && Date.now() >= expiry) await expireQueued(context, conversationId);
     let next = await read(context, (state) => selectDispatchWork(state, conversationId));
     if (!next || next.phase === 'blocked') return;
+    if (startupHold === true) return;
+    if (typeof startupHold === 'function') {
+      const holdEpoch = startupHoldEpoch;
+      const heldProfileId = await read(context, async (state) => {
+        const current = await state.get('conversation-work', next!.view.turnId);
+        if (current?.phase === 'settled') return null;
+        const frozen = current?.requestRef
+          ? await getWorkRequest(state.tx, next!.view.turnId, current.requestRef)
+          : undefined;
+        if (frozen?.runtimeProfileId !== undefined) return frozen.runtimeProfileId;
+        const conversation = await state.get('conversation-views', conversationId);
+        if (!conversation) return null;
+        return (await withRuntimeSelection(state, conversation)).runtimeProfileId;
+      });
+      const currentHold = currentStartupHold();
+      if (heldProfileId === null || closed || stopping || currentHold === true) return;
+      if (startupHoldEpoch !== holdEpoch) {
+        setImmediate(tick);
+        return;
+      }
+      if (typeof currentHold === 'function' && currentHold(next.origin, heldProfileId)) {
+        startupHeldLanes.add(key(context) + ':' + conversationId);
+        return;
+      }
+    }
     if (next.phase === 'queued' && backgroundTrigger(next.trigger) && deps.canStartBackground) {
       // User work must remain runnable even if the budget store is unavailable. Submitted
       // work is selected ahead of this branch and is never bypassed or interrupted.
@@ -1300,15 +1343,19 @@ export function createConversationService(deps: ConversationDependencies): Conve
     }
   }
   function tick() {
-    if (closed || stopping || dispatchPaused) return;
+    if (closed || stopping || dispatchPaused || startupHold === true) return;
     for (const context of contexts.values()) {
       const queued = pending.get(key(context));
-      const due = Object.entries(queued?.expires ?? {})
-        .filter(([, at]) => Date.now() >= at)
-        .map(([id]) => id);
+      const due = new Set(
+        Object.entries(queued?.expires ?? {})
+          .filter(([, at]) => Date.now() >= at)
+          .map(([id]) => id),
+      );
       for (const conversationId of new Set([...(queued?.conversations ?? []), ...due])) {
         const lane = key(context) + ':' + conversationId;
         if (lanes.has(lane) || closed || stopping) continue;
+        if (startupHeldLanes.has(lane) && !due.has(conversationId)) continue;
+        startupHeldLanes.delete(lane);
         const task = advance(context, conversationId)
           .catch((error: unknown) =>
             deps.onError?.(error, context, conversationId, 'conversation.schedule'),
@@ -1427,7 +1474,7 @@ export function createConversationService(deps: ConversationDependencies): Conve
       return { message, turn: view, duplicate: false };
     });
     if (!receipt.duplicate) observeQuery(context, receipt.message, input.trigger);
-    wake(context);
+    wake(context, receipt.message.conversationId);
     return receipt;
   }
 
@@ -1692,6 +1739,8 @@ export function createConversationService(deps: ConversationDependencies): Conve
           });
         }
       });
+      clearStartupHeldLanes();
+      if (startupHold !== true) tick();
     },
     async main(context) {
       const existing = await read(context, async (state) => {
@@ -2405,7 +2454,7 @@ export function createConversationService(deps: ConversationDependencies): Conve
             await change(state, { type: 'message.updated', message: structuredClone(message) });
           });
         });
-      wake(context);
+      wake(context, input.conversationId);
       return read(context, async (state) =>
         deliveryReceipt(state, input.conversationId, requestKey, admitted.duplicate),
       );
@@ -2722,7 +2771,7 @@ export function createConversationService(deps: ConversationDependencies): Conve
       if (cancelledBeforeDispatch) preparationCancels.get(turnId)?.();
       if (cancelledBeforeDispatch === true)
         await deps.onPreparationAborted?.(context, conversationId);
-      wake(context);
+      wake(context, conversationId);
       return read(context, async (state) => (await state.get('conversation-work', turnId))!.view);
     },
     async reconcileTurn(context, conversationId, turnId) {
@@ -2738,11 +2787,12 @@ export function createConversationService(deps: ConversationDependencies): Conve
         if (work.phase === 'blocked') work.phase = work.requestRef ? 'dispatching' : 'queued';
         return work.view;
       });
-      wake(context);
+      wake(context, conversationId);
       return view;
     },
     async acceptRunResult(context, turnId, result) {
       await accept(context, turnId, result);
+      clearScopeStartupHeldLanes(context);
       wake(context);
     },
     async respondUserInput(context, input) {
@@ -3043,7 +3093,16 @@ export function createConversationService(deps: ConversationDependencies): Conve
       identifier(context.principalId);
       await read(context, () => undefined);
       await deliverReplyFallbacks(context);
+      clearScopeStartupHeldLanes(context);
       wake(context);
+    },
+    setStartupHold(
+      hold: boolean | ((context: RequestContext, profileId: string | undefined) => boolean),
+    ) {
+      if (startupHold === hold) return;
+      startupHold = hold;
+      clearStartupHeldLanes();
+      if (startupHold !== true) tick();
     },
     async tryPauseDispatch(isIdle) {
       if (closed || stopping || dispatchPaused || !isIdle()) return false;
@@ -3057,6 +3116,7 @@ export function createConversationService(deps: ConversationDependencies): Conve
     async close() {
       stopping = true;
       clearInterval(timer);
+      startupHeldLanes.clear();
       contexts.clear();
       await Promise.allSettled([...lanes.values()]);
       pending.clear();

@@ -800,8 +800,10 @@ export class Harness {
       (result) => result.status,
     );
   }
-  dispose(): Promise<void> {
-    return this.observer.async('api.dispose', {}, () => this.disposeInternal());
+  dispose(options?: { force?: boolean }): Promise<void> {
+    return this.observer.async('api.dispose', {}, () =>
+      this.disposeInternal(options?.force === true),
+    );
   }
 
   private active(): void {
@@ -1263,11 +1265,13 @@ export class Harness {
       binding.pendingTools--;
     }
   }
-  private async disposeInternal(): Promise<void> {
+  private async disposeInternal(force = false): Promise<void> {
     if (this.disposed) return;
-    if (this.pending) throw new Error('Session operation pending');
-    if ([...this.bindings.values()].some((b) => b.busy || b.pendingTools))
-      throw new Error('Session busy');
+    if (!force) {
+      if (this.pending) throw new Error('Session operation pending');
+      if ([...this.bindings.values()].some((b) => b.busy || b.pendingTools))
+        throw new Error('Session busy');
+    }
     await this.observer.async('native.dispose', {}, () => this.driver.dispose());
     this.executions.clear();
     this.disposed = true;

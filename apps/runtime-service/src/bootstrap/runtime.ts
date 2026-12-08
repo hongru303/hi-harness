@@ -889,36 +889,91 @@ export async function assembleRuntime(
       console.warn('Native subagent result recovery failed; pending receipts retained'),
   });
   const modelUpgrade = integration?.conversationModelUpgrade;
-  const modelUpgrades = new Map<string, Promise<void>>();
+  type ModelUpgradeOutcome =
+    | 'completed'
+    | 'waiting_desktop_default'
+    | 'waiting_missing_profile'
+    | 'failed';
+  type PendingModelUpgrade = {
+    deferred: boolean;
+    promise: Promise<ModelUpgradeOutcome>;
+  };
+  const modelUpgrades = new Map<string, PendingModelUpgrade>();
   const waitingForDesktopDefault = Symbol();
-  function upgradeConversationModels(context: RequestContext) {
+  const waitingForMissingProfile = Symbol();
+  function upgradeConversationModels(
+    context: RequestContext,
+    options?: {
+      deferMissingProfiles?: boolean;
+      isProfilePending?: (profileId: string) => boolean;
+    },
+  ): Promise<ModelUpgradeOutcome> | undefined {
     if (!modelUpgrade) return;
     const scope = dataScopeKey(context.scope);
+    const deferred = Boolean(options?.deferMissingProfiles);
+    const runUpgrade = (
+      ownerEntry: () => PendingModelUpgrade,
+      useDeferred: boolean,
+    ): Promise<ModelUpgradeOutcome> => {
+      let sawMissingOrPending = false;
+      return bundle.conversations
+        .upgradeModels(context, modelUpgrade, async (profileId) => {
+          if (useDeferred && options?.isProfilePending?.(profileId)) {
+            sawMissingOrPending = true;
+            throw waitingForMissingProfile;
+          }
+          const profile = runtimes.list(context).find((item) => item.profileId === profileId);
+          if (!profile) {
+            if (useDeferred) {
+              sawMissingOrPending = true;
+              throw waitingForMissingProfile;
+            }
+            return;
+          }
+          return modelUpgrade.select(profile.kind, async () => {
+            const status = runtimes.desktopDefaultStatus?.(context, profileId);
+            if (status && status.availability !== 'ready') throw waitingForDesktopDefault;
+            return runtimes.models!(context, profileId);
+          });
+        })
+        .then((): ModelUpgradeOutcome => 'completed')
+        .catch((error: unknown): ModelUpgradeOutcome => {
+          if (modelUpgrades.get(scope) === ownerEntry()) {
+            modelUpgrades.delete(scope);
+          }
+          if (sawMissingOrPending || error === waitingForMissingProfile) {
+            return 'waiting_missing_profile';
+          }
+          if (error === waitingForDesktopDefault) {
+            // The account can resume while this optional migration waits for the
+            // desktop connection. Leave the stored migration eligible for a later read.
+            return 'waiting_desktop_default';
+          }
+          log.warn('conversation_model_upgrade_failed', {
+            errorType: error instanceof Error ? error.name : 'Unknown',
+            ...(error instanceof ApplicationError ? { code: error.code } : {}),
+          });
+          return 'failed';
+        });
+    };
     const pending = modelUpgrades.get(scope);
-    if (pending) return pending;
-    const upgrade = bundle.conversations
-      .upgradeModels(context, modelUpgrade, async (profileId) => {
-        const profile = runtimes.list(context).find((item) => item.profileId === profileId);
-        if (!profile) return;
-        return modelUpgrade.select(profile.kind, async () => {
-          const status = runtimes.desktopDefaultStatus?.(context, profileId);
-          if (status && status.availability !== 'ready') throw waitingForDesktopDefault;
-          return runtimes.models!(context, profileId);
+    if (pending) {
+      if (!deferred && pending.deferred) {
+        let rerunEntry!: PendingModelUpgrade;
+        const rerunPromise = pending.promise.then((outcome) => {
+          if (outcome === 'completed') return outcome;
+          return runUpgrade(() => rerunEntry, false);
         });
-      })
-      .catch((error: unknown) => {
-        if (error === waitingForDesktopDefault) {
-          // The account can resume while this optional migration waits for the
-          // desktop connection. Leave the stored migration eligible for a later read.
-          modelUpgrades.delete(scope);
-          return;
-        }
-        log.warn('conversation_model_upgrade_failed', {
-          errorType: error instanceof Error ? error.name : 'Unknown',
-          ...(error instanceof ApplicationError ? { code: error.code } : {}),
-        });
-      });
-    modelUpgrades.set(scope, upgrade);
+        rerunEntry = { deferred: false, promise: rerunPromise };
+        modelUpgrades.set(scope, rerunEntry);
+        return rerunPromise;
+      }
+      return pending.promise;
+    }
+    let entry!: PendingModelUpgrade;
+    const upgrade = runUpgrade(() => entry, deferred);
+    entry = { deferred, promise: upgrade };
+    modelUpgrades.set(scope, entry);
     return upgrade;
   }
   function previewRuntimeFile(
@@ -945,6 +1000,27 @@ export async function assembleRuntime(
   const conversations = bundle.chat;
   return {
     previewRuntimeFile,
+    upgradeConversationModels,
+    async resumeConversationsOnly(
+      context: RequestContext,
+      isCancelled?: () => boolean,
+      isProfilePending?: (profileId: string) => boolean,
+    ) {
+      if (isCancelled?.()) return false;
+      if (migrateProfile) {
+        await bundle.conversations.resume(context);
+        return false;
+      }
+      const outcome = await upgradeConversationModels(context, {
+        deferMissingProfiles: true,
+        ...(isProfilePending ? { isProfilePending } : {}),
+      });
+      if (isCancelled?.()) return false;
+      await bundle.conversations.resume(context);
+      return (
+        outcome === undefined || outcome === 'completed' || outcome === 'waiting_desktop_default'
+      );
+    },
     desktopGoals: createDesktopGoals(
       storage,
       bundle.conversations,
@@ -983,11 +1059,26 @@ export async function assembleRuntime(
     tools,
     followups,
     updates,
+    beginClose: () => bundle.beginClose(),
     async close() {
       await outputs.close();
       await conversationIntegration?.close();
       await subagentResults.close();
-      await conversations.close();
+      let abortStuckPrewarm: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await bundle.close({
+          onActiveTurnsDrained() {
+            // All active execution turns have finished; if a background prewarm RPC
+            // (e.g. Codex thread/start) is still stuck, close the runtime host after 2s.
+            abortStuckPrewarm = setTimeout(() => {
+              void runtimes.close().catch(() => {});
+            }, 2_000);
+            abortStuckPrewarm.unref();
+          },
+        });
+      } finally {
+        if (abortStuckPrewarm !== undefined) clearTimeout(abortStuckPrewarm);
+      }
       await runtimes.close();
       await goalWorkspace.drain();
     },

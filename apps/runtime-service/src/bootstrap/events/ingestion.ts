@@ -329,7 +329,18 @@ export function assembleIngestion(
       closed = true;
       const results = await Promise.allSettled([
         ...[...owners.values()].map(async ({ ready, loops }) => {
-          await ready;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              ready,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, 2_000);
+                timer.unref();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
           await Promise.all(loops.map((loop) => loop.stop()));
         }),
         channels.close(),

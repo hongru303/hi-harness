@@ -103,6 +103,7 @@ export function createApplicationHandler(services: GatewayServices, origin: () =
             identity = await services.authenticate(auth.slice(7), agentId);
           } catch (error) {
             if (
+              (error instanceof ApplicationError && error.code === 'unavailable') ||
               !services.authenticateNative ||
               !/^\/v1\/(runtime-extension|runtime-tools\/invoke|runtime-hook)$/.test(url.pathname)
             )
@@ -111,7 +112,11 @@ export function createApplicationHandler(services: GatewayServices, origin: () =
           }
           if (agentId !== undefined && identity.scope.agentId !== agentId)
             throw new Error('agent_scope_mismatch');
-        } catch {
+        } catch (error) {
+          if (error instanceof ApplicationError && error.code === 'unavailable') {
+            send(503, { error: 'unavailable' });
+            return;
+          }
           send(401, { error: 'unauthenticated' });
           return;
         }

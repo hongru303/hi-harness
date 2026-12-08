@@ -121,6 +121,8 @@ export interface RuntimeServiceDependencies {
     typeof import('./launch/managed-harnesses.js').createManagedHarnesses
   >['connect'];
   backgroundSubagentRecovery?: boolean;
+  /** Defer post-listen local runtime restore, enterprise refresh, and agent resume off the critical startup path. */
+  deferBackgroundResume?: boolean;
   embeddingTransport?: import('@hh/memory').EmbeddingTransport;
   embeddingSettings?: import('@hh/gateway').GatewayServices['embeddingSettings'];
   registerEmbeddingActivation?(
@@ -214,7 +216,10 @@ export interface RuntimeServiceDependencies {
   /** Private installed-desktop tools made available to the built-in Codex profile. */
   localCodexTools?: { bin: string; skillWorkspace: string };
   /** Restore owned desktop runtimes before conversations resume. */
-  startLocalRuntimes?(control: NonNullable<RuntimeServiceHandle['localRuntimes']>): Promise<void>;
+  startLocalRuntimes?(
+    control: NonNullable<RuntimeServiceHandle['localRuntimes']>,
+    signal?: AbortSignal,
+  ): Promise<void>;
   ingestion?: IngestionServiceOptions;
   execution?: ConversationExecutionPort;
   /** Optional backend adapter factory. Mutually exclusive with execution. */

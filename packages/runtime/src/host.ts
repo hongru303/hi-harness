@@ -119,11 +119,17 @@ export function createRuntimeHost(
   }
   const referenceReaders = new Map<string, Harness>();
   const connections = new Map<string, Promise<RuntimeConnection>>();
+  const activeResources = new Set<{
+    close: () => Promise<void>;
+    forceDispose: () => Promise<void>;
+  }>();
+  const hostCloseController = new AbortController();
   const desktopDefaults = new Map<string, DesktopDefaultAttempt>();
   const sessionAdapters = new Map<string, RuntimeAdapter>();
   const facades = new WeakMap<RuntimeAdapter, RuntimeAdapter>();
   const runAdapters = new Map<string, RuntimeAdapter>();
   let closed = false;
+  let closing: Promise<void> | undefined;
   for (const profile of initialProfiles) registerProfile(profile);
   const permitted = (context: RequestContext, profile: RuntimeProfileConfiguration) =>
     (!profile.principalId || profile.principalId === context.principalId) &&
@@ -225,19 +231,29 @@ export function createRuntimeHost(
   options.registry?.register(nativePlugin);
   const bridges = new Map<string, Promise<ExtensionBridge>>();
   const bridgeFor = (context: RequestContext) => {
+    if (closed) return Promise.reject(unavailable());
     const key = JSON.stringify([dataScopeKey(context.scope), context.principalId]);
     let bridge = bridges.get(key);
     if (!bridge) {
       bridge = createExtension(structuredClone(context))
-        .then((extension) =>
-          ExtensionBridge.listen([
+        .then((extension) => {
+          if (closed) throw unavailable();
+          return ExtensionBridge.listen([
             ...(extension.tools ?? []),
             ...eventDispatchTools.map((tool) => ({
               ...tool,
               inputSchema: tool.inputSchema as Record<string, import('@hh/harness-adapter').Json>,
             })),
-          ]),
-        )
+          ]);
+        })
+        .then(async (listening) => {
+          if (closed) {
+            bridges.delete(key);
+            await listening.dispose();
+            throw unavailable();
+          }
+          return listening;
+        })
         .catch((error) => {
           bridges.delete(key);
           throw error;
@@ -273,124 +289,202 @@ export function createRuntimeHost(
             invoke,
           )
         : createExtension(trusted, invoke);
-    const preparing = prepareExtension().catch((error: unknown) => {
-      if (!startup) throw error;
-      throw new DesktopStartupError('tool_catalog_failed');
-    });
-    if (startup) {
-      // The native child and tools have independent preparation. Own the child before
-      // waiting for the catalog, which may outlive this startup attempt.
-      const toolPhase = (phase: 'tools_ready' | 'tools_failed') => {
-        if (!startup.signal.aborted)
-          startupLog.info('runtime.codex.default_startup', {
-            attemptId: startup.attemptId,
-            phase,
-            elapsedMs: Math.round(performance.now() - startup.startedAt),
-          });
-      };
-      void preparing.then(
-        () => toolPhase('tools_ready'),
-        () => toolPhase('tools_failed'),
-      );
-    }
-    const resource = await profile.create({
-      context: trusted,
-      nativeSession,
-      ...(startup
-        ? { startup: { attemptId: startup.attemptId, startedAt: startup.startedAt } }
-        : { extension: await preparing }),
-      ...(selected ? { model: selected.model } : {}),
-      ...(startup
-        ? {
-            onConnectionLost: startup.onConnectionLost,
-            onConnectionRestored: startup.onConnectionRestored,
-          }
-        : {}),
-      bridge: () => bridgeFor(trusted),
-    });
-    let disposal: Promise<void> | undefined;
-    const closeResource = () => (startup ? (disposal ??= resource.close()) : resource.close());
-    startup?.ownResource(closeResource);
-    startup?.signal.throwIfAborted();
-    const sdk = resource.harness;
-    let extension: Awaited<typeof preparing>;
-    if (startup) {
-      const signal = startup.signal;
-      let onAbort: () => void;
-      const cancelled = new Promise<never>((_resolve, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
+    const connectStartedAt = performance.now();
+    let toolsMs = 0;
+    let createMs = 0;
+    let bindMs = 0;
+    let closeResource: (() => Promise<void>) | undefined;
+    try {
+      const preparing = prepareExtension().catch((error: unknown) => {
+        if (!startup) throw error;
+        throw new DesktopStartupError('tool_catalog_failed');
       });
-      const ready = sdk.describe().then((info) => {
-        if (info.availability !== 'ready') throw new DesktopStartupError('driver_unavailable');
-      });
-      try {
-        [extension] = await Promise.race([Promise.all([preparing, ready]), cancelled]);
-      } finally {
-        signal.removeEventListener('abort', onAbort!);
+      if (startup) {
+        // The native child and tools have independent preparation. Own the child before
+        // waiting for the catalog, which may outlive this startup attempt.
+        const toolPhase = (phase: 'tools_ready' | 'tools_failed') => {
+          if (!startup.signal.aborted)
+            startupLog.info('runtime.codex.default_startup', {
+              attemptId: startup.attemptId,
+              phase,
+              elapsedMs: Math.round(performance.now() - startup.startedAt),
+            });
+        };
+        void preparing.then(
+          () => toolPhase('tools_ready'),
+          () => toolPhase('tools_failed'),
+        );
       }
-      signal.throwIfAborted();
-      sdk.mount(extension);
-    } else extension = await preparing;
-    binding = await options
-      .bindRuntime({
-        harness: sdk,
+      const preparedExtension = startup ? undefined : await preparing;
+      if (!startup) toolsMs = Math.round(performance.now() - connectStartedAt);
+      const createStartedAt = performance.now();
+      const resource = await profile.create({
         context: trusted,
-        profile,
         nativeSession,
-        extension,
-        activeToolNames: async (session) =>
-          (nativeSession
-            ? await sidechatTools(trusted, profile)
-            : (await definition(trusted)).tools
-          )
-            .filter(
-              (tool) =>
-                !tool.interactiveOnly ||
-                session?.purpose !== 'sidechat' ||
-                session.sidechatOrigin === 'hh',
-            )
-            .map((tool) => tool.name),
-        ...(selected?.beginRun ? { beginRun: selected.beginRun } : {}),
-        ...(profile.artifactRoot ? { artifactRoot: profile.artifactRoot } : {}),
-        product: {
-          ...(options.storage ? { storage: options.storage } : {}),
-          ...(options.onSubagentActivity ? { onSubagentActivity: options.onSubagentActivity } : {}),
-          ...(options.onSubagentError ? { onSubagentError: options.onSubagentError } : {}),
-          ...(options.computerUseAccess ? { computerUseAccess: options.computerUseAccess } : {}),
-        },
-        bindSession(id, bound) {
-          const key = connectionKey(trusted, profile.profileId) + '\n' + id;
-          if (bound) sessionAdapters.set(key, binding.adapter);
-          else sessionAdapters.delete(key);
-        },
-        bindRun(id, bound) {
-          const key = connectionKey(trusted, profile.profileId) + '\n' + id;
-          if (bound) runAdapters.set(key, binding.adapter);
-          else runAdapters.delete(key);
-        },
-      })
-      .catch(async (error) => {
-        if (!startup) await closeResource();
-        throw error;
+        ...(startup
+          ? { startup: { attemptId: startup.attemptId, startedAt: startup.startedAt } }
+          : { extension: preparedExtension! }),
+        ...(selected ? { model: selected.model } : {}),
+        ...(startup
+          ? {
+              onConnectionLost: startup.onConnectionLost,
+              onConnectionRestored: startup.onConnectionRestored,
+            }
+          : {}),
+        bridge: () => bridgeFor(trusted),
       });
-    return {
-      harness: sdk,
-      isCurrent: () => revision === revisions.get(profile.profileId),
-      ...(resource.entryPath ? { entryPath: resource.entryPath } : {}),
-      ...(selected ? { modelRoute: selected.model.baseUrl } : {}),
-      adapter: binding.adapter,
-      cacheKey,
-      idle: binding.idle,
-      resolveToolOrigin: binding.resolveToolOrigin,
-      async close() {
+      if (!startup) createMs = Math.round(performance.now() - createStartedAt);
+      let disposal: Promise<void> | undefined;
+      const resourceHandle = {
+        close: () => {
+          const run = (disposal ??= Promise.resolve()
+            .then(() => resource.close())
+            .then(
+              () => {
+                activeResources.delete(resourceHandle);
+              },
+              (error) => {
+                if (disposal === run) disposal = undefined;
+                throw error;
+              },
+            ));
+          return run;
+        },
+        forceDispose: async () => {
+          await resource.harness.dispose({ force: true }).catch(() => {});
+          await resourceHandle.close().catch(() => {});
+        },
+      };
+      closeResource = resourceHandle.close;
+      activeResources.add(resourceHandle);
+      if (closed) {
+        await closeResource();
+        throw unavailable();
+      }
+      startup?.ownResource(closeResource);
+      startup?.signal.throwIfAborted();
+      const sdk = resource.harness;
+      let extension: Awaited<typeof preparing>;
+      if (startup) {
+        const signal = startup.signal;
+        let onAbort: () => void;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        const ready = sdk.describe().then((info) => {
+          if (info.availability !== 'ready') throw new DesktopStartupError('driver_unavailable');
+        });
         try {
-          await binding.close();
+          [extension] = await Promise.race([Promise.all([preparing, ready]), cancelled]);
         } finally {
-          await closeResource();
+          signal.removeEventListener('abort', onAbort!);
         }
-      },
-    };
+        signal.throwIfAborted();
+        sdk.mount(extension);
+      } else extension = preparedExtension!;
+      const bindStartedAt = performance.now();
+      binding = await options
+        .bindRuntime({
+          harness: sdk,
+          context: trusted,
+          profile,
+          nativeSession,
+          extension,
+          activeToolNames: async (session) =>
+            (nativeSession
+              ? await sidechatTools(trusted, profile)
+              : (await definition(trusted)).tools
+            )
+              .filter(
+                (tool) =>
+                  !tool.interactiveOnly ||
+                  session?.purpose !== 'sidechat' ||
+                  session.sidechatOrigin === 'hh',
+              )
+              .map((tool) => tool.name),
+          ...(selected?.beginRun ? { beginRun: selected.beginRun } : {}),
+          ...(profile.artifactRoot ? { artifactRoot: profile.artifactRoot } : {}),
+          product: {
+            ...(options.storage ? { storage: options.storage } : {}),
+            ...(options.onSubagentActivity
+              ? { onSubagentActivity: options.onSubagentActivity }
+              : {}),
+            ...(options.onSubagentError ? { onSubagentError: options.onSubagentError } : {}),
+            ...(options.computerUseAccess ? { computerUseAccess: options.computerUseAccess } : {}),
+          },
+          bindSession(id, bound) {
+            const key = connectionKey(trusted, profile.profileId) + '\n' + id;
+            if (bound) sessionAdapters.set(key, binding.adapter);
+            else sessionAdapters.delete(key);
+          },
+          bindRun(id, bound) {
+            const key = connectionKey(trusted, profile.profileId) + '\n' + id;
+            if (bound) runAdapters.set(key, binding.adapter);
+            else runAdapters.delete(key);
+          },
+        })
+        .catch(async (error) => {
+          if (!startup) await closeResource!();
+          throw error;
+        });
+      if (!startup) {
+        bindMs = Math.round(performance.now() - bindStartedAt);
+        startupLog.info('runtime.connection.connect', {
+          profileKind: profile.kind,
+          nativeSession,
+          hasSelectedModel: Boolean(selected),
+          toolsMs,
+          createMs,
+          bindMs,
+          totalMs: Math.round(performance.now() - connectStartedAt),
+          outcome: 'ok',
+        });
+      }
+      return {
+        harness: sdk,
+        isCurrent: () => revision === revisions.get(profile.profileId),
+        ...(resource.entryPath ? { entryPath: resource.entryPath } : {}),
+        ...(selected ? { modelRoute: selected.model.baseUrl } : {}),
+        adapter: binding.adapter,
+        cacheKey,
+        idle: binding.idle,
+        resolveToolOrigin: binding.resolveToolOrigin,
+        async close() {
+          let closeTimer: ReturnType<typeof setTimeout> | undefined;
+          const closingBinding = Promise.resolve()
+            .then(() => binding.close())
+            .catch(() => {});
+          try {
+            await Promise.race([
+              closingBinding,
+              new Promise<void>((resolve) => {
+                closeTimer = setTimeout(resolve, 1_500);
+                closeTimer.unref();
+              }),
+            ]);
+          } finally {
+            if (closeTimer !== undefined) clearTimeout(closeTimer);
+            await closeResource!();
+          }
+        },
+      };
+    } catch (error) {
+      if (!startup) {
+        startupLog.warn('runtime.connection.connect', {
+          profileKind: profile.kind,
+          nativeSession,
+          hasSelectedModel: Boolean(selected),
+          toolsMs,
+          createMs,
+          bindMs,
+          totalMs: Math.round(performance.now() - connectStartedAt),
+          outcome: 'error',
+          errorType: error instanceof Error ? error.name : 'Unknown',
+        });
+      }
+      throw error;
+    }
   };
 
   const unavailable = () => new ApplicationError('unavailable', '执行器暂不可用');
@@ -802,8 +896,32 @@ export function createRuntimeHost(
         bridge: () => bridgeFor(context),
         ...(resolved ? { model: resolved.model } : {}),
       });
+      let dispatchDisposal: Promise<void> | undefined;
+      const dispatchHandle = {
+        close: () => {
+          const run = (dispatchDisposal ??= Promise.resolve()
+            .then(() => resource.close())
+            .then(
+              () => {
+                activeResources.delete(dispatchHandle);
+              },
+              (error) => {
+                if (dispatchDisposal === run) dispatchDisposal = undefined;
+                throw error;
+              },
+            ));
+          return run;
+        },
+        forceDispose: async () => {
+          await resource.harness.dispose({ force: true }).catch(() => {});
+          await dispatchHandle.close().catch(() => {});
+        },
+      };
+      activeResources.add(dispatchHandle);
+      const dispatchSignal = AbortSignal.any([input.signal, hostCloseController.signal]);
       try {
-        input.signal.throwIfAborted();
+        if (closed) throw unavailable();
+        dispatchSignal.throwIfAborted();
         const session = await resource.harness.createConversation({
           toolNames: eventDispatchTools.map((tool) => tool.name),
           ...(model
@@ -813,16 +931,16 @@ export function createRuntimeHost(
         try {
           resolved?.beginRun?.(input.attemptId, 'side');
           await resource.harness.run(session.id, input.instruction, {
-            signal: input.signal,
+            signal: dispatchSignal,
             userInputDeniedReason: 'Background event routing is unattended',
             authorizeTool: async ({ name }) =>
               eventDispatchTools.some((tool) => tool.name === name) ? 'allow' : 'deny',
           });
         } finally {
-          await resource.harness.closeSession(session.id);
+          await resource.harness.closeSession(session.id).catch(() => {});
         }
       } finally {
-        await resource.close();
+        await dispatchHandle.close();
       }
     },
     async nativeInferenceModels(context, profileId) {
@@ -1170,24 +1288,80 @@ export function createRuntimeHost(
         }
       await Promise.all(retiring);
     },
-    async close() {
-      closed = true;
-      const retiring = [...desktopDefaults.values()].map((attempt) =>
-        attempt.retire(unavailable()),
-      );
-      const readers = [...referenceReaders.values()];
-      referenceReaders.clear();
-      await Promise.allSettled(readers.map((reader) => reader.dispose()));
-      const results = await Promise.allSettled(connections.values());
-      for (const result of results) if (result.status === 'fulfilled') await result.value.close();
-      connections.clear();
-      sessionAdapters.clear();
-      runAdapters.clear();
-      const owned = await Promise.allSettled(bridges.values());
-      for (const bridge of owned) if (bridge.status === 'fulfilled') await bridge.value.dispose();
-      bridges.clear();
-      await Promise.all(retiring);
-      desktopDefaults.clear();
+    close() {
+      return (closing ??= (async () => {
+        closed = true;
+        hostCloseController.abort();
+        const retiring = [...desktopDefaults.values()].map((attempt) =>
+          attempt.retire(unavailable()),
+        );
+        desktopDefaults.clear();
+        const readers = [...referenceReaders.values()];
+        referenceReaders.clear();
+        const pendingConnections = [...connections.values()];
+        connections.clear();
+        sessionAdapters.clear();
+        runAdapters.clear();
+        const pendingBridges = [...bridges.values()];
+        bridges.clear();
+
+        // Close every connection in parallel (avoiding N * timeout serialization) and do not
+        // wait behind a hung connect()/initialize before closing already-ready connections.
+        const closingConnections = Promise.allSettled(
+          pendingConnections.map((entry) =>
+            entry.then(
+              (conn) => conn.close(),
+              () => {},
+            ),
+          ),
+        );
+        const bounded = async (work: Promise<unknown>, timeoutMs: number) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              work,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+                timer.unref();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+        const forceDisposeActiveResources = async () => {
+          if (activeResources.size === 0) return;
+          await bounded(
+            Promise.allSettled([...activeResources].map((handle) => handle.forceDispose())),
+            1_000,
+          );
+        };
+        const closingReaders = Promise.allSettled(readers.map((reader) => reader.dispose()));
+        const connectionsDone = Promise.allSettled([
+          closingConnections,
+          closingReaders,
+          Promise.allSettled(retiring),
+        ]);
+        await bounded(connectionsDone, 1_600);
+        await forceDisposeActiveResources();
+        await bounded(connectionsDone, 500);
+        // Dispose extension bridges only after connections/resources have closed so active
+        // tool sessions do not reject with "Bridge in use"; force-close if a hung session remains.
+        await bounded(
+          Promise.allSettled(
+            pendingBridges.map((entry) =>
+              entry.then(
+                (bridge) => bridge.dispose().catch(() => bridge.dispose({ force: true })),
+                () => {},
+              ),
+            ),
+          ),
+          1_000,
+        );
+        // Retry any resource whose first driver.dispose() failed only because its bridge session
+        // was still in use before bridge.dispose({ force: true }) cleared active bindings.
+        await forceDisposeActiveResources();
+      })());
     },
   };
 }

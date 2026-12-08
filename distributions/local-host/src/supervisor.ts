@@ -2,7 +2,7 @@ import { fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@hh/observability';
-import { prepareAgentWorkspace } from '@hh/fs';
+import { ensurePrivateDirectory, prepareAgentWorkspace } from '@hh/fs';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -94,6 +94,8 @@ export async function superviseRuntime(options: {
     /* Optional telemetry never owns Runtime availability. */
   });
   let child: ReturnType<typeof spawn> | undefined;
+  let readyForControl = false;
+  const pendingControlMessages: Record<string, unknown>[] = [];
   let setup = options.setup;
   let promoting = false;
   let stopping = false;
@@ -110,7 +112,19 @@ export async function superviseRuntime(options: {
     try {
       process.kill(process.platform === 'win32' ? pid : -pid, 'SIGKILL');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ESRCH') return;
+      // On macOS, kill(-pgid, SIGKILL) returns EPERM when the group leader is already a zombie
+      // awaiting waitpid (e.g. a repeated kill or immediate exit before libuv reaps SIGCHLD).
+      if (process.platform === 'darwin' && code === 'EPERM') {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch (pidError) {
+          if ((pidError as NodeJS.ErrnoException).code !== 'ESRCH') throw pidError;
+        }
+        return;
+      }
+      throw error;
     }
   };
   const stop = () => {
@@ -141,6 +155,13 @@ export async function superviseRuntime(options: {
       }
       const value = JSON.parse(line);
       const target = child;
+      const sendControl = (message: Record<string, unknown>) => {
+        if (readyForControl && target?.connected) {
+          target.send(message, () => {});
+        } else if (!stopping && !readyForControl && pendingControlMessages.length < 16) {
+          pendingControlMessages.push(message);
+        }
+      };
       if (value?.kind === 'finish_first_setup' && setup && !promoting && target?.stdin) {
         promoting = true;
         log.info('desktop.setup_worker_draining');
@@ -149,25 +170,22 @@ export async function superviseRuntime(options: {
           if (target.pid && target.exitCode === null && target.signalCode === null)
             killGroup(target.pid);
         }, effectiveShutdownMs);
-      } else if (value?.kind === 'finish_onboarding' && target?.connected) {
-        target.send({ type: 'hh.finishOnboarding' }, () => {});
-      } else if (value?.kind === 'apply_codex_account' && target?.connected) {
-        target.send({ type: 'hh.restart' }, () => {});
-      } else if (value?.kind === 'apply_embedding_settings' && target?.connected) {
-        target.send({ type: 'hh.applyEmbedding' }, () => {});
-      } else if (value?.kind === 'apply_storage_primary' && !setup && target?.connected) {
+      } else if (value?.kind === 'finish_onboarding') {
+        sendControl({ type: 'hh.finishOnboarding' });
+      } else if (value?.kind === 'apply_codex_account') {
+        sendControl({ type: 'hh.restart' });
+      } else if (value?.kind === 'apply_embedding_settings') {
+        sendControl({ type: 'hh.applyEmbedding' });
+      } else if (value?.kind === 'apply_storage_primary' && !setup) {
         const operationId = value.storageStartupOperationId;
         if (operationId !== undefined && !isStorageStartupOperationId(operationId)) return;
-        target.send(
-          {
-            type: 'hh.applyStoragePrimary',
-            ...(operationId ? { storageStartupOperationId: operationId } : {}),
-            ...(operationId === undefined && value.relaunchDesktop === true
-              ? { relaunchDesktop: true }
-              : {}),
-          },
-          () => {},
-        );
+        sendControl({
+          type: 'hh.applyStoragePrimary',
+          ...(operationId ? { storageStartupOperationId: operationId } : {}),
+          ...(operationId === undefined && value.relaunchDesktop === true
+            ? { relaunchDesktop: true }
+            : {}),
+        });
       } else if (value?.kind === 'abort_startup' && typeof value.attemptId === 'string') {
         interruptStartup?.(value.attemptId);
       } else if (breadcrumbBatchSchema.safeParse(value).success) {
@@ -188,14 +206,29 @@ export async function superviseRuntime(options: {
   });
   process.stdin.resume();
   let expires = Date.now() + databaseWaitMs;
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (env['NODE_COMPILE_CACHE'] === undefined) {
+    const runtimeDir = join(directory, '.runtime');
+    const compileCacheDir = join(runtimeDir, 'node-compile-cache');
+    try {
+      await ensurePrivateDirectory(runtimeDir);
+      await ensurePrivateDirectory(compileCacheDir);
+      env['NODE_COMPILE_CACHE'] = compileCacheDir;
+    } catch (error) {
+      log.warn('runtime.compile_cache_unavailable', {
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      });
+    }
+  }
   try {
     while (!stopping) {
       const id = randomUUID();
       const attemptStartedAt = launchStartedAt;
       const operationId = pendingStorageStartupOperationId;
       const recoveryOperationId = recoveringStorageOperationId;
+      const defaultConfigPath = join(directory, 'hh.json');
       let timedOut = false;
+      let attemptEnded = false;
       let workerPid: number | undefined;
       let interruptPrepare!: () => void;
       const interrupted = new Promise<undefined>((resolve) => {
@@ -224,18 +257,6 @@ export async function superviseRuntime(options: {
         ...(operationId ? { storageStartupOperationId: operationId } : {}),
         ...(recoveryOperationId ? { recoveringStorageOperationId: recoveryOperationId } : {}),
       };
-      const launch = await Promise.race([
-        Promise.resolve(options.publishStartup?.(baseStartupState)).then(() =>
-          timedOut || stopping ? undefined : options.prepare(setup),
-        ),
-        interrupted,
-      ]);
-      if (!launch || timedOut || stopping) {
-        interruptStartup = undefined;
-        return timedOut ? storageStartupTimeoutExitCode : 0;
-      }
-      for (const warning of launch.warnings)
-        log.warn('desktop.feature_unavailable', { reason: warning });
       const startedAt = new Date(attemptStartedAt).toISOString();
       const diagnosticFile = 'runtime-' + id + '.json';
       let stderrTail = '';
@@ -249,31 +270,270 @@ export async function superviseRuntime(options: {
           stderrTail = stderrTail.slice(stderrTail.indexOf('\n') + 1);
         }
       };
-      // A private process group contains only this Runtime and the native processes it launches.
-      child = spawn(
-        process.execPath,
-        [
-          ...(reports
-            ? [
-                '--report-on-fatalerror',
-                '--report-uncaught-exception',
-                '--report-exclude-env',
-                '--report-exclude-network',
-                '--report-compact',
-                '--report-directory=' + reports,
-                '--report-filename=' + diagnosticFile,
-              ]
-            : []),
-          entry,
-          '--supervised',
-        ],
-        {
-          env: { ...env, HH_CONFIG: launch.input.env.HH_CONFIG },
-          detached: process.platform !== 'win32',
-          windowsHide: true,
-          stdio: ['pipe', 'inherit', 'pipe', 'ipc'],
-        },
-      );
+
+      interface SpawnedWorker {
+        worker: ReturnType<typeof spawn>;
+        exited: Promise<[number | null, string | null]>;
+        contextTimer: ReturnType<typeof setInterval> | undefined;
+        hasExited: () => boolean;
+      }
+
+      const spawnWorker = (configPath: string | undefined): SpawnedWorker => {
+        stderrTail = '';
+        pendingLine = '';
+        const workerEnv: NodeJS.ProcessEnv = { ...env };
+        if (configPath !== undefined) workerEnv['HH_CONFIG'] = configPath;
+        else delete workerEnv['HH_CONFIG'];
+        // A private process group contains only this Runtime and the native processes it launches.
+        const worker = spawn(
+          process.execPath,
+          [
+            ...(reports
+              ? [
+                  '--report-on-fatalerror',
+                  '--report-uncaught-exception',
+                  '--report-exclude-env',
+                  '--report-exclude-network',
+                  '--report-compact',
+                  '--report-directory=' + reports,
+                  '--report-filename=' + diagnosticFile,
+                ]
+              : []),
+            entry,
+            '--supervised',
+          ],
+          {
+            env: workerEnv,
+            detached: process.platform !== 'win32',
+            windowsHide: true,
+            stdio: ['pipe', 'inherit', 'pipe', 'ipc'],
+          },
+        );
+        readyForControl = false;
+        child = worker;
+        workerPid = worker.pid;
+        let spawned = false;
+        let exitedSettled = false;
+        let resolveExited!: (result: [number | null, string | null]) => void;
+        const exited = new Promise<[number | null, string | null]>((resolve) => {
+          resolveExited = resolve;
+        });
+        const settleExit = (code: number | null, signal: string | null) => {
+          if (exitedSettled) return;
+          exitedSettled = true;
+          resolveExited([code, signal]);
+        };
+        worker.once('spawn', () => {
+          spawned = true;
+        });
+        worker.once('exit', (code, signal) => {
+          settleExit(code, signal);
+        });
+        worker.on('error', (error) => {
+          log.error(spawned ? 'runtime.worker_error' : 'runtime.worker_spawn_failed', {
+            errorType: error instanceof Error ? error.name : 'Unknown',
+          });
+          if (worker.pid === undefined || worker.exitCode !== null || worker.signalCode !== null) {
+            settleExit(worker.exitCode ?? 1, worker.signalCode);
+          }
+        });
+        worker.stderr?.on('data', (chunk: Buffer) => {
+          process.stderr.write(chunk);
+          pendingLine += chunk.toString('utf8');
+          const lines = pendingLine.split('\n');
+          pendingLine = lines.pop()!.slice(-128 * 1024);
+          for (const line of lines) remember(line);
+        });
+        log.info('desktop.startup_phase', {
+          phase: 'worker_spawn',
+          supervisorElapsedMs: Math.round(process.uptime() * 1000),
+        });
+        if (worker.pid) {
+          report(
+            {
+              kind: 'runtime_started',
+              id,
+              pid: worker.pid,
+              startedAt,
+              diagnosticFile: reports ? diagnosticFile : undefined,
+            },
+            true,
+          );
+        }
+        const contextTimer = monitor
+          ? setInterval(() => report({ kind: 'runtime_context', id, stderrTail }), 15_000)
+          : undefined;
+        return {
+          worker,
+          exited,
+          contextTimer,
+          hasExited: () => exitedSettled,
+        };
+      };
+
+      const finalizeWorkerExit = async (
+        target: SpawnedWorker,
+        code: number | null,
+        signal: string | null,
+        expected: boolean,
+      ) => {
+        clearInterval(target.contextTimer);
+        if (target.worker.pid && process.platform !== 'win32') killGroup(target.worker.pid);
+        if (target.worker.stderr && !target.worker.stderr.readableEnded) {
+          await Promise.race([once(target.worker.stderr, 'end'), delay(100)]);
+        }
+        if (pendingLine) remember(pendingLine);
+        if (target.worker.pid) {
+          report(
+            {
+              kind: 'runtime_stopped',
+              id,
+              pid: target.worker.pid,
+              startedAt,
+              endedAt: new Date().toISOString(),
+              code,
+              signal,
+              expected,
+              diagnosticFile: reports ? diagnosticFile : undefined,
+              stderrTail,
+            },
+            true,
+          );
+        }
+        if (child === target.worker) child = undefined;
+        if (workerPid === target.worker.pid) workerPid = undefined;
+      };
+
+      const reapWorker = async (target: SpawnedWorker, expected: boolean) => {
+        if (
+          target.worker.pid &&
+          !target.hasExited() &&
+          target.worker.exitCode === null &&
+          target.worker.signalCode === null
+        ) {
+          killGroup(target.worker.pid);
+        }
+        const exit = await Promise.race([
+          target.exited,
+          delay(1000).then(
+            () =>
+              [target.worker.exitCode, target.worker.signalCode] as [number | null, string | null],
+          ),
+        ]);
+        await finalizeWorkerExit(target, exit[0], exit[1], expected);
+        return exit;
+      };
+
+      let readiness: Promise<void> | undefined;
+      let migration: RuntimeStartupMigrationProgress | undefined;
+      let migrationPhaseStartedAt: number | undefined;
+      let lastProgress = 0;
+      let startupPublication = Promise.resolve();
+      const publishStartup = (progress?: RuntimeStartupMigrationProgress) => {
+        if (!options.publishStartup || !workerPid || attemptEnded) return startupPublication;
+        const publishedWorkerPid = workerPid;
+        const state: Omit<RuntimeStartupState, 'nonce' | 'hostPid'> = {
+          ...baseStartupState,
+          workerPid: publishedWorkerPid,
+          ...(progress && migrationPhaseStartedAt !== undefined
+            ? { migration: progress, migrationPhaseStartedAt }
+            : {}),
+        };
+        startupPublication = startupPublication.then(() => {
+          if (attemptEnded || workerPid !== publishedWorkerPid) return;
+          return options.publishStartup!(state);
+        });
+        return startupPublication;
+      };
+
+      // Contract: apps/runtime-service/src/main.ts waits for { type: 'hh.launch', input } over IPC
+      // before reading HH_CONFIG or hh.json, so pre-spawning overlaps Node boot with prepare().
+      let activeWorker = spawnWorker(defaultConfigPath);
+      const startupPublicationFailed = () => {
+        if (attemptEnded) return;
+        log.error('desktop.startup_publication_failed');
+        activeWorker.worker.stdin?.end();
+      };
+      void publishStartup().catch(startupPublicationFailed);
+
+      const preparePromise = Promise.resolve().then(() => options.prepare(setup));
+      // Prevent unhandledRejection when interrupted or early worker exit wins before prepare() settles.
+      preparePromise.catch(() => {});
+
+      const raceResult = await Promise.race([
+        preparePromise.then(
+          (launch) => ({ kind: 'prepared' as const, launch }),
+          (error: unknown) => ({ kind: 'prepare_failed' as const, error }),
+        ),
+        interrupted.then(() => ({ kind: 'interrupted' as const })),
+        activeWorker.exited.then((exit) => ({ kind: 'worker_exited' as const, exit })),
+      ]);
+
+      const settleStartupPublication = () => {
+        const publications = Promise.allSettled([startupPublication]);
+        return timedOut
+          ? Promise.race([publications.then(() => true), delay(250, false)])
+          : publications.then(() => true);
+      };
+
+      if (raceResult.kind === 'prepare_failed') {
+        attemptEnded = true;
+        interruptStartup = undefined;
+        await reapWorker(activeWorker, true);
+        await settleStartupPublication();
+        if (timedOut || stopping) return timedOut ? storageStartupTimeoutExitCode : 0;
+        throw raceResult.error;
+      }
+
+      if (raceResult.kind === 'worker_exited') {
+        attemptEnded = true;
+        interruptStartup = undefined;
+        const [code, signal] = raceResult.exit;
+        await finalizeWorkerExit(
+          activeWorker,
+          code,
+          signal,
+          stopping || timedOut || code === databaseBusyExitCode,
+        );
+        await settleStartupPublication();
+        if (stopping) return forced ? 0 : (code ?? 1);
+        if (timedOut) return storageStartupTimeoutExitCode;
+        if (code !== databaseBusyExitCode || Date.now() >= expires) {
+          pendingStorageStartupOperationId = undefined;
+          return signal ? 1 : (code ?? 1);
+        }
+        log.info('runtime.waiting_for_database');
+        await delay(100);
+        continue;
+      }
+
+      if (raceResult.kind === 'interrupted' || timedOut || stopping) {
+        attemptEnded = true;
+        interruptStartup = undefined;
+        await reapWorker(activeWorker, true);
+        await settleStartupPublication();
+        return timedOut ? storageStartupTimeoutExitCode : 0;
+      }
+
+      const launch = raceResult.launch;
+      for (const warning of launch.warnings)
+        log.warn('desktop.feature_unavailable', { reason: warning });
+
+      // Equivalence guard: if prepare() produced a non-default HH_CONFIG, reap the pre-spawned
+      // worker and respawn with the exact requested HH_CONFIG before sending hh.launch.
+      if (launch.input.env['HH_CONFIG'] !== defaultConfigPath) {
+        await reapWorker(activeWorker, true);
+        if (stopping || timedOut) {
+          attemptEnded = true;
+          interruptStartup = undefined;
+          await settleStartupPublication();
+          return timedOut ? storageStartupTimeoutExitCode : 0;
+        }
+        activeWorker = spawnWorker(launch.input.env['HH_CONFIG']);
+        void publishStartup().catch(startupPublicationFailed);
+      }
+
+      const worker = activeWorker.worker;
       const launchInput: RuntimeLaunchInput = {
         ...launch.input,
         ...(!setup
@@ -283,60 +543,6 @@ export async function superviseRuntime(options: {
           : {}),
         ...(operationId ? { storageStartupOperationId: operationId } : {}),
       };
-      log.info('desktop.startup_phase', {
-        phase: 'worker_spawn',
-        supervisorElapsedMs: Math.round(process.uptime() * 1000),
-      });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        process.stderr.write(chunk);
-        pendingLine += chunk.toString('utf8');
-        const lines = pendingLine.split('\n');
-        pendingLine = lines.pop()!.slice(-128 * 1024);
-        for (const line of lines) remember(line);
-      });
-      report(
-        {
-          kind: 'runtime_started',
-          id,
-          pid: child.pid,
-          startedAt,
-          diagnosticFile: reports ? diagnosticFile : undefined,
-        },
-        true,
-      );
-      const contextTimer = monitor
-        ? setInterval(() => report({ kind: 'runtime_context', id, stderrTail }), 15_000)
-        : undefined;
-      const worker = child;
-      workerPid = worker.pid;
-      let readiness: Promise<void> | undefined;
-      let migration: RuntimeStartupMigrationProgress | undefined;
-      let migrationPhaseStartedAt: number | undefined;
-      let lastProgress = 0;
-      let startupPublication = Promise.resolve();
-      const publishStartup = (progress?: RuntimeStartupMigrationProgress) => {
-        if (!options.publishStartup || !workerPid) return startupPublication;
-        const state: Omit<RuntimeStartupState, 'nonce' | 'hostPid'> = {
-          ...baseStartupState,
-          workerPid,
-          ...(progress && migrationPhaseStartedAt !== undefined
-            ? { migration: progress, migrationPhaseStartedAt }
-            : {}),
-        };
-        startupPublication = startupPublication.then(() => options.publishStartup!(state));
-        return startupPublication;
-      };
-      const startupPublicationFailed = () => {
-        log.error('desktop.startup_publication_failed');
-        worker.stdin?.end();
-      };
-      void publishStartup()
-        .then(() => {
-          if (worker.connected && !stopping && !timedOut) {
-            worker.send({ type: 'hh.launch', input: launchInput }, () => {});
-          }
-        })
-        .catch(startupPublicationFailed);
       let migrationDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
       let restartShutdownTimer: ReturnType<typeof setTimeout> | undefined;
       let forcedRestartCode: number | undefined;
@@ -370,7 +576,8 @@ export async function superviseRuntime(options: {
           );
         }
       };
-      child.on('message', (value: unknown) => {
+      // Attach message listener before sending hh.launch so immediate replies cannot be missed.
+      worker.on('message', (value: unknown) => {
         if (!value || typeof value !== 'object' || !('type' in value)) return;
         if (
           !stopping &&
@@ -458,11 +665,20 @@ export async function superviseRuntime(options: {
           clearMigrationTimer();
           pendingStorageStartupOperationId = undefined;
           recoveringStorageOperationId = undefined;
+          readyForControl = true;
+          if (worker.connected && pendingControlMessages.length) {
+            for (const queued of pendingControlMessages.splice(0)) {
+              worker.send(queued, () => {});
+            }
+          }
           const ready = value.ready as RuntimeReady;
+          const readyWorkerPid = worker.pid;
           report({ kind: 'diagnostic_service', url: ready.url }, true);
           readiness = startupPublication
             .then(() =>
-              !stopping && !timedOut && workerPid ? launch.ready(ready, workerPid) : undefined,
+              !stopping && !timedOut && !attemptEnded && readyWorkerPid
+                ? launch.ready(ready, readyWorkerPid)
+                : undefined,
             )
             .then(() => {
               interruptStartup = undefined;
@@ -488,38 +704,27 @@ export async function superviseRuntime(options: {
               value.message.kind === 'diagnostic_service',
           );
       });
-      const [code, signal] = (await once(child, 'exit').finally(() => {
+      if (worker.connected && !stopping && !timedOut) {
+        worker.send({ type: 'hh.launch', input: launchInput }, () => {});
+      }
+      const [code, signal] = await activeWorker.exited.finally(() => {
+        attemptEnded = true;
         clearMigrationTimer();
         clearRestartShutdownTimer();
         interruptStartup = undefined;
-      })) as [number | null, string | null];
+      });
       const publications = Promise.allSettled([readiness, startupPublication]);
       const settled = timedOut
         ? await Promise.race([publications.then(() => true), delay(250, false)])
         : (await publications, true);
-      clearInterval(contextTimer);
-      if (child.pid && process.platform !== 'win32') killGroup(child.pid);
-      if (child.stderr && !child.stderr.readableEnded)
-        await Promise.race([once(child.stderr, 'end'), delay(100)]);
-      if (pendingLine) remember(pendingLine);
       const effectiveRestartCode = isRestartExitCode(code) ? code : forcedRestartCode;
       const restarting = !setup && effectiveRestartCode !== undefined;
-      report(
-        {
-          kind: 'runtime_stopped',
-          id,
-          pid: child.pid,
-          startedAt,
-          endedAt: new Date().toISOString(),
-          code,
-          signal,
-          expected: stopping || promoting || restarting || code === databaseBusyExitCode,
-          diagnosticFile: reports ? diagnosticFile : undefined,
-          stderrTail,
-        },
-        true,
+      await finalizeWorkerExit(
+        activeWorker,
+        code,
+        signal,
+        stopping || promoting || restarting || code === databaseBusyExitCode,
       );
-      child = undefined;
       if (stopping) return forced || restarting ? 0 : (code ?? 1);
       if (timedOut) {
         if (

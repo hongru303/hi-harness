@@ -126,6 +126,8 @@ test('Windows client bridge forwards Runtime, grouped task and Goal draft reques
     ]),
     ['GET', '/v1/harness-installations/codex?view=selected'],
     ['GET', '/v1/runtime-profiles?view=main&profileId=pi'],
+    ['GET', '/v1/runtime-profiles?view=selection'],
+    ['GET', '/v1/runtime-profiles?view=selection&profileId=pi'],
     ['POST', '/v1/runtime-profiles/codex/default-connection'],
     ['GET', '/v1/tasks/counts'],
     ['GET', '/v1/tasks?limit=20&worker=agent&section=unfinished'],

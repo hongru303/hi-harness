@@ -328,7 +328,6 @@ test(
     assert.equal(pi.id, 'pi-fixture');
     const main = await client.main('pi');
     assert.equal(main.model.id, pi.id);
-    await writeFile(sessionFile, main.nativeSessionId);
     await client.send(main.conversationId, 'Run the Pi probe', 'pi-first');
     const piRun = await t.waitFor(
       async () => {
@@ -339,6 +338,9 @@ test(
       },
       { timeout: 8000, interval: 50 },
     );
+    const mainAfterPi = await client.get(main.conversationId);
+    assert.ok(mainAfterPi.nativeSessionId);
+    await writeFile(sessionFile, mainAfterPi.nativeSessionId);
     assert.equal(process.kill(old.pid, 0), true);
     assert.equal(strongCheckSettled, false);
     assert.ok(JSON.stringify(piRun.messages).includes('read_probe'));
@@ -401,7 +403,7 @@ test(
       },
       { timeout: 5000, interval: 50 },
     );
-    assert.equal(sideRun.nativeSessionId, main.nativeSessionId);
+    assert.equal(sideRun.nativeSessionId, mainAfterPi.nativeSessionId);
     assert.equal(calls[1].origin.runtimeKind, 'codex');
     assert.equal(calls[1].origin.conversationId, sidechat.conversationId);
     assert.equal(calls[1].origin.runId, sideRun.runId);

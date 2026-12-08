@@ -258,6 +258,10 @@ export interface ConversationService {
     input: ExternalMessageInput,
   ): Promise<MessageView & { speakBudget?: { last2h: number; sinceHuman: number } }>;
   resume(context: RequestContext): Promise<void>;
+  /** Hold dispatch globally (true) or only for pending runtime profiles (predicate). */
+  setStartupHold?(
+    hold: boolean | ((context: RequestContext, profileId: string | undefined) => boolean),
+  ): void;
   /** Pause queue dispatch only if the service is still idle after pending dispatches settle. */
   tryPauseDispatch(isIdle: () => boolean): Promise<boolean>;
   close(): Promise<void>;

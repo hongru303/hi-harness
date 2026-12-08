@@ -158,6 +158,7 @@ import {
 } from '@hh/observability';
 import { createAgentDirectory, createAccountAuthentication } from '@hh/identity';
 import type {
+  LocalAccount,
   RuntimeServiceConfig,
   RuntimeServiceDependencies,
   RuntimeServiceHandle,
@@ -276,6 +277,19 @@ function startupPhase(dependencies: RuntimeServiceDependencies, phase: string) {
       phase,
       workerElapsedMs: Math.round(process.uptime() * 1000),
     });
+}
+
+function formatDesktopConnection(
+  url: string,
+  account: Pick<LocalAccount, 'token'>,
+  context: RequestContext,
+): string {
+  return JSON.stringify({
+    url,
+    token: account.token,
+    agentId: context.scope.agentId,
+    scope: context.scope,
+  });
 }
 
 export async function startRuntimeService(
@@ -562,6 +576,23 @@ async function startWithProvider(
   const defaultSkillSync = dependencies.syncDefaultSkills;
   const defaultSkillSyncReadyAfter = new Map<string, number>();
   const defaultSkillSyncStop = new AbortController();
+  const backgroundStop = new AbortController();
+  let backgroundResume: Promise<void> | undefined;
+  let earlyResume: Promise<void> | undefined;
+  const migrationFailedScopes = new Set<string>();
+  const migrationFailedOwners = new Set<string>();
+  const migrationSucceededScopes = new Set<string>();
+  const earlyUpgradedScopes = new Set<string>();
+  const pendingAuthMigrationScopes = new Set<string>();
+  const pendingAuthResumeContexts = new Map<string, RequestContext>();
+  const requiresProfileMigration = Boolean(dependencies.prepareProfileMigration);
+  const requiresModelUpgrade = Boolean(dependencies.conversationModelUpgrade);
+  let migrationFailedGlobal = false;
+  let refreshMigrationHold: (() => void) | undefined;
+  let localRuntimesPending = false;
+  const pendingLocalProfiles = new Set<string>();
+  let postRestoreMigrationPending = false;
+  const activeAccountSessions = new Set<Promise<void>>();
   function scheduleDefaultSkills(
     context: RequestContext,
     workspace: string,
@@ -603,7 +634,16 @@ async function startWithProvider(
       }
     }
     await publishNative(context);
-    await resumeAgent(context);
+    await raceAbort(resumeAgent(context), backgroundStop.signal);
+    const resumeState = resumeStates.get(nativeKey(context));
+    if (
+      !localRuntimesPending &&
+      resumeState?.completedGeneration === localeGeneration &&
+      resumeState.completedLocale === displayLanguage
+    ) {
+      const upgrade = nativeRuntime?.upgradeConversationModels(context);
+      if (upgrade) await raceAbort(upgrade, backgroundStop.signal);
+    }
     dependencies.monitoring?.identify(context);
     return context;
   };
@@ -1233,11 +1273,49 @@ async function startWithProvider(
         };
   const nativeGrants = new Map<string, { token: string; context: RequestContext }>();
   const nativeWrites = new Map<string, Promise<void>>();
+  const desktopConnectionWrites = new Map<string, Promise<void>>();
   const preparedBridges = new Set<string>();
   const nativeKey = (context: RequestContext) =>
     JSON.stringify([dataScopeKey(context.scope), context.principalId]);
   const nativeDirectory = (key: string) =>
     join(config.storage.dataRoot, 'native', createHash('sha256').update(key).digest('hex'));
+  function serializeDesktopConnectionWrite(key: string, work: () => Promise<void>): Promise<void> {
+    const previous = desktopConnectionWrites.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(work);
+    desktopConnectionWrites.set(
+      key,
+      next.catch(() => {}),
+    );
+    return next;
+  }
+  async function writeDesktopConnectionFiles(
+    key: string,
+    context: RequestContext,
+    account: LocalAccount | undefined,
+  ) {
+    if (!gateway || !account) return;
+    const desktop = formatDesktopConnection(gateway.url, account, context);
+    await serializeDesktopConnectionWrite(key, async () => {
+      await writePrivateTextFile(join(nativeDirectory(key), 'desktop-connection.json'), desktop);
+      if (config.accounts.length === 1 && context.scope.agentId === 'default') {
+        await writePrivateTextFile(
+          join(config.storage.dataRoot, 'desktop-connection.json'),
+          desktop,
+        );
+      }
+    });
+  }
+  async function publishDesktopConnection(context: RequestContext) {
+    if (!gateway) return;
+    const key = nativeKey(context);
+    const account = (await activeLocalAccounts()).find(
+      (a) =>
+        a.tenantId === context.scope.tenantId &&
+        a.accountId === context.scope.accountId &&
+        a.accountId === context.principalId,
+    );
+    await writeDesktopConnectionFiles(key, context, account);
+  }
   async function publishNative(context: RequestContext, prepareBridge = false) {
     if (!gateway) return;
     const key = nativeKey(context);
@@ -1257,20 +1335,7 @@ async function startWithProvider(
           a.accountId === context.scope.accountId &&
           a.accountId === context.principalId,
       );
-      if (account) {
-        const desktop = JSON.stringify({
-          url: gateway!.url,
-          token: account.token,
-          agentId: context.scope.agentId,
-          scope: context.scope,
-        });
-        await writePrivateTextFile(join(directory, 'desktop-connection.json'), desktop);
-        if (config.accounts.length === 1 && context.scope.agentId === 'default')
-          await writePrivateTextFile(
-            join(config.storage.dataRoot, 'desktop-connection.json'),
-            desktop,
-          );
-      }
+      await writeDesktopConnectionFiles(key, context, account);
       // Desktop channel authorization works before a Harness is configured.
       if (!nativeRuntime) return;
       const grant = nativeGrants.get(key) ?? {
@@ -1302,35 +1367,194 @@ async function startWithProvider(
       throw error;
     }
   }
-  async function resumeAgent(context: RequestContext) {
+  let localeGeneration = 0;
+  interface ResumeState {
+    completedGeneration?: number;
+    completedLocale?: 'en' | 'zh-CN';
+    inFlight?:
+      | {
+          promise: Promise<void>;
+          generation: number;
+          locale: 'en' | 'zh-CN';
+          partial: boolean;
+        }
+      | undefined;
+  }
+  const resumeStates = new Map<string, ResumeState>();
+  async function executeAgentResume(
+    context: RequestContext,
+    state: ResumeState,
+    attemptGeneration: number,
+    attemptLocale: 'en' | 'zh-CN',
+    partial: boolean,
+  ) {
+    const scopeKey = dataScopeKey(context.scope);
+    const agentKey = nativeKey(context);
+    if (partial) {
+      pendingAuthResumeContexts.set(agentKey, structuredClone(context));
+      if (requiresProfileMigration || requiresModelUpgrade) {
+        pendingAuthMigrationScopes.add(scopeKey);
+      }
+    }
     // Initialize storage interceptors before resuming work for this scope.
     await plugins.initialize(context);
+    if (backgroundStop.signal.aborted) return;
     const blocked = (await plugins.list(context)).some(
       (plugin) =>
         plugin.desiredEnabled &&
         plugin.state === 'error' &&
         plugin.manifest.capabilities?.includes('storage:intercept'),
     );
+    if (backgroundStop.signal.aborted) return;
     if (!blocked) {
-      await ingestion?.resume(context);
-      await initializeDefaultSchedules?.(
+      if (partial && localRuntimesPending) {
+        const earlyReady = nativeRuntime
+          ? await nativeRuntime.resumeConversationsOnly(
+              context,
+              () => backgroundStop.signal.aborted,
+              (profileId) => pendingLocalProfiles.has(profileId),
+            )
+          : (await conversations.resume(context), true);
+        if (earlyReady) {
+          earlyUpgradedScopes.add(scopeKey);
+          if (!requiresProfileMigration) {
+            pendingAuthMigrationScopes.delete(scopeKey);
+            if (requiresModelUpgrade) refreshMigrationHold?.();
+          }
+        }
+      } else {
+        await ingestion?.resume(context);
+        if (backgroundStop.signal.aborted) return;
+        if (initializeDefaultSchedules) {
+          let canCreateDefaultSchedules = false;
+          if (execution && compiler && !usesDebugExecution) {
+            const decided = await decisionEnabled?.(context);
+            if (backgroundStop.signal.aborted) return;
+            if (decided) {
+              const account = await readAccount(context);
+              if (backgroundStop.signal.aborted) return;
+              canCreateDefaultSchedules = !dependencies.managesAccountSchedules?.(
+                account?.providerId,
+              );
+            }
+          }
+          await initializeDefaultSchedules(
+            context,
+            canCreateDefaultSchedules,
+            Boolean(execution && compiler && !usesDebugExecution),
+            attemptLocale,
+          );
+        }
+        if (backgroundStop.signal.aborted) return;
+        memoryProcessing?.resume(context);
+        await conversations.resume(context);
+        if (backgroundStop.signal.aborted) return;
+        await taskNudge?.resume(context);
+        if (backgroundStop.signal.aborted) return;
+        await resumeTaskConfirmations?.(context);
+        if (backgroundStop.signal.aborted) return;
+        await goalDefaultSchedules?.resume(context);
+        if (backgroundStop.signal.aborted) return;
+        await processing?.resume(context);
+        if (backgroundStop.signal.aborted) return;
+        if (attemptGeneration === localeGeneration && attemptLocale === displayLanguage) {
+          state.completedGeneration = attemptGeneration;
+          state.completedLocale = attemptLocale;
+        }
+        const ownerKey = `${context.scope.tenantId}\n${context.scope.accountId}`;
+        migrationSucceededScopes.add(scopeKey);
+        pendingAuthResumeContexts.delete(agentKey);
+        const clearedScope = migrationFailedScopes.delete(scopeKey);
+        const clearedPendingAuth = pendingAuthMigrationScopes.delete(scopeKey);
+        if (
+          clearedScope ||
+          clearedPendingAuth ||
+          postRestoreMigrationPending ||
+          migrationFailedGlobal ||
+          migrationFailedOwners.has(ownerKey)
+        ) {
+          refreshMigrationHold?.();
+        }
+      }
+    }
+  }
+  async function resumeAgent(context: RequestContext) {
+    const key = nativeKey(context);
+    let state = resumeStates.get(key);
+    if (!state) {
+      state = {};
+      resumeStates.set(key, state);
+    }
+    while (true) {
+      if (backgroundStop.signal.aborted) return;
+      if (
+        state.completedGeneration === localeGeneration &&
+        state.completedLocale === displayLanguage
+      ) {
+        return;
+      }
+      if (state.inFlight) {
+        const currentInFlight = state.inFlight;
+        try {
+          await currentInFlight.promise;
+        } catch (error) {
+          if (
+            backgroundStop.signal.aborted ||
+            (currentInFlight.generation === localeGeneration &&
+              currentInFlight.locale === displayLanguage &&
+              (!currentInFlight.partial || localRuntimesPending))
+          ) {
+            throw error;
+          }
+          continue;
+        }
+        if (backgroundStop.signal.aborted) return;
+        if (
+          state.completedGeneration === localeGeneration &&
+          state.completedLocale === displayLanguage
+        ) {
+          return;
+        }
+        if (
+          currentInFlight.generation === localeGeneration &&
+          currentInFlight.locale === displayLanguage &&
+          (!currentInFlight.partial || localRuntimesPending)
+        ) {
+          return;
+        }
+        continue;
+      }
+      const attemptGeneration = localeGeneration;
+      const attemptLocale = displayLanguage;
+      const attemptPartial = localRuntimesPending;
+      let inFlightEntry: ResumeState['inFlight'];
+      const run = executeAgentResume(
         context,
-        Boolean(
-          execution &&
-            compiler &&
-            !usesDebugExecution &&
-            (await decisionEnabled?.(context)) &&
-            !dependencies.managesAccountSchedules?.((await readAccount(context))?.providerId),
-        ),
-        Boolean(execution && compiler && !usesDebugExecution),
-        displayLanguage,
-      );
-      memoryProcessing?.resume(context);
-      await conversations.resume(context);
-      await taskNudge?.resume(context);
-      await resumeTaskConfirmations?.(context);
-      await goalDefaultSchedules?.resume(context);
-      await processing?.resume(context);
+        state,
+        attemptGeneration,
+        attemptLocale,
+        attemptPartial,
+      ).finally(() => {
+        if (state.inFlight === inFlightEntry) {
+          state.inFlight = undefined;
+        }
+      });
+      inFlightEntry = {
+        promise: run,
+        generation: attemptGeneration,
+        locale: attemptLocale,
+        partial: attemptPartial,
+      };
+      state.inFlight = inFlightEntry;
+      await run;
+      if (
+        backgroundStop.signal.aborted ||
+        (attemptGeneration === localeGeneration &&
+          attemptLocale === displayLanguage &&
+          (!attemptPartial || localRuntimesPending))
+      ) {
+        return;
+      }
     }
   }
   const authenticateNative = async (token: string, agentId?: string) => {
@@ -1383,6 +1607,7 @@ async function startWithProvider(
       ...(configuredDecision ? { fallback: configuredDecision } : {}),
     });
     decisionEnabled = decisionSettings.enabled;
+    startupPhase(dependencies, 'decision_provider');
     const preferences = dependencies.ingestion?.snapshot;
     processing = startEventProcessing(
       hookedStorage,
@@ -1563,6 +1788,7 @@ async function startWithProvider(
       storage: hookedStorage,
       scheduler: processing.scheduler,
       conversations,
+      signal: backgroundStop.signal,
     });
     goalDefaultSchedules = createGoalDefaultSchedules({
       displayLanguage: () => displayLanguage,
@@ -1570,6 +1796,7 @@ async function startWithProvider(
       scheduler: processing.scheduler,
       conversations,
       goalsRoot: join(storage.databasePath, '..', '..', 'goals'),
+      signal: backgroundStop.signal,
     });
     // 记忆服务的落点按 Agent workspace/dataRoot 解析，生成循环与端上 CRUD 共用。
     const memoryWikiRoot = async (context: RequestContext) =>
@@ -2158,6 +2385,7 @@ async function startWithProvider(
       }
     }
     const store = memoryStore;
+    startupPhase(dependencies, 'memory_service');
     if (store) {
       dependencies.registerEmbeddingActivation?.(async (configuration, transport) => {
         const next = configuration
@@ -2447,12 +2675,14 @@ async function startWithProvider(
       await ingestion!.resume(dependencies.ingestion.context);
       memoryProcessing.resume(dependencies.ingestion.context);
     }
+    startupPhase(dependencies, 'ingestion_resume');
     registry.validateConfiguration();
     if (dependencies.diagnosticReporter)
       diagnosticReports = await createDesktopDiagnosticReports(
         join(config.storage.dataRoot, 'desktop-diagnostic-reports'),
         dependencies.diagnosticReporter,
       );
+    startupPhase(dependencies, 'diagnostic_reports');
     const diagnostics = createDiagnosticService({
       storage,
       ...(ingestion ? { channels: ingestion.channels.diagnostics } : {}),
@@ -2499,17 +2729,65 @@ async function startWithProvider(
       },
     });
     let stopping: Promise<void> | undefined;
+    const makeLocalRuntimeHold =
+      () =>
+      (context: RequestContext, profileId: string | undefined): boolean => {
+        if (!nativeRuntime) return true;
+        const scopeKey = dataScopeKey(context.scope);
+        const scopeFailed =
+          !migrationSucceededScopes.has(scopeKey) &&
+          (migrationFailedGlobal ||
+            migrationFailedScopes.has(scopeKey) ||
+            migrationFailedOwners.has(`${context.scope.tenantId}\n${context.scope.accountId}`));
+        if (scopeFailed) return true;
+        const scopeMigrationReady =
+          migrationSucceededScopes.has(scopeKey) ||
+          (!requiresProfileMigration &&
+            (!requiresModelUpgrade || earlyUpgradedScopes.has(scopeKey)));
+        if (!scopeMigrationReady) return true;
+        if (!localRuntimesPending && pendingLocalProfiles.size === 0) {
+          return false;
+        }
+        try {
+          const profiles = nativeRuntime.runtimes.list(context);
+          if (!profileId) {
+            return !profiles.some((profile) => !pendingLocalProfiles.has(profile.profileId));
+          }
+          if (pendingLocalProfiles.has(profileId)) return true;
+          return !profiles.some((profile) => profile.profileId === profileId);
+        } catch {
+          return true;
+        }
+      };
+    refreshMigrationHold = () => {
+      if (backgroundStop.signal.aborted) return;
+      if (
+        !localRuntimesPending &&
+        !postRestoreMigrationPending &&
+        pendingLocalProfiles.size === 0 &&
+        pendingAuthMigrationScopes.size === 0 &&
+        !migrationFailedGlobal &&
+        migrationFailedScopes.size === 0 &&
+        migrationFailedOwners.size === 0
+      ) {
+        conversations.setStartupHold?.(false);
+      } else {
+        conversations.setStartupHold?.(makeLocalRuntimeHold());
+      }
+    };
     const localRuntimes: RuntimeServiceHandle['localRuntimes'] = nativeRuntime && {
       async connection(scope: DataScope) {
+        if (stopping || backgroundStop.signal.aborted) throw new Error('runtime_host_closed');
         const context = await agents.resolve(
           { scope, principalId: scope.accountId, requestId: randomUUID(), traceId: randomUUID() },
           scope.agentId,
         );
+        if (stopping || backgroundStop.signal.aborted) throw new Error('runtime_host_closed');
         await publishNative(context, true);
         return join(nativeDirectory(nativeKey(context)), 'runtime-goals.json');
       },
       register(profile) {
-        if (stopping) throw new Error('runtime_host_closed');
+        if (stopping || backgroundStop.signal.aborted) throw new Error('runtime_host_closed');
         nativeRuntime!.runtimes.registerHarnessProfile(profile);
       },
     };
@@ -2560,11 +2838,23 @@ async function startWithProvider(
             );
           if (!localRuntimes || !dependencies.connectManagedHarness)
             throw new ApplicationError('unavailable', 'harness_unavailable');
-          return {
-            profileId: await dependencies.connectManagedHarness(localRuntimes, context.scope, kind),
-          };
+          const profileId = await dependencies.connectManagedHarness(
+            localRuntimes,
+            context.scope,
+            kind,
+          );
+          pendingLocalProfiles.delete(profileId);
+          if (localRuntimesPending && !backgroundStop.signal.aborted) {
+            conversations.setStartupHold?.(makeLocalRuntimeHold());
+          }
+          return { profileId };
         },
       };
+    if (dependencies.deferBackgroundResume && localRuntimes && dependencies.startLocalRuntimes) {
+      localRuntimesPending = true;
+      postRestoreMigrationPending = true;
+      conversations.setStartupHold?.(makeLocalRuntimeHold());
+    }
     gateway = await startGateway(config.gateway, {
       ...(dependencies.storageControlToken && storageController
         ? {
@@ -2617,10 +2907,30 @@ async function startWithProvider(
               decisions: decisionSettings.api,
               ...(nativeRuntime
                 ? {
-                    conversations: nativeRuntime.conversations,
+                    conversations: {
+                      ...nativeRuntime.conversations,
+                      models: (context, profileId) =>
+                        raceAbort(
+                          nativeRuntime.conversations.models(context, profileId),
+                          backgroundStop.signal,
+                        ),
+                    },
                     tools: nativeRuntime.tools,
                     updates: nativeRuntime.updates,
-                    runtimes: nativeRuntime.runtimes,
+                    runtimes: nativeRuntime.runtimes.startDesktopDefault
+                      ? {
+                          ...nativeRuntime.runtimes,
+                          startDesktopDefault: (context, profileId, retry) =>
+                            raceAbort(
+                              nativeRuntime.runtimes.startDesktopDefault!(
+                                context,
+                                profileId,
+                                retry,
+                              ),
+                              backgroundStop.signal,
+                            ),
+                        }
+                      : nativeRuntime.runtimes,
                     sessionReferences: createSessionReferenceService({
                       root: join(config.storage.dataRoot, 'session-references'),
                       providers: async (request) => [
@@ -2718,29 +3028,47 @@ async function startWithProvider(
       ...(nativeRuntime || opening
         ? {
             onAccountSession(context) {
-              setImmediate(() => {
-                void (async () => {
-                  const locale = await readAppDisplayLanguage(deviceEnvironmentFile);
-                  if (displayLanguage !== locale) {
-                    displayLanguage = locale;
-                    await resumeAgent(context);
+              const task = new Promise<void>((resolve) => {
+                setImmediate(() => {
+                  if (backgroundStop.signal.aborted) {
+                    resolve();
+                    return;
                   }
-                  await opening?.initialize(context, locale);
-                })().catch((error: unknown) => {
-                  log.warn('first_run.message_goal_initialization_failed', {
-                    errorType: error instanceof Error ? error.name : 'Unknown',
-                  });
-                });
-                if (!nativeRuntime) return;
-                void agents
-                  .getDefinition(context)
-                  .then(({ workspace }) => prewarmSkillCatalog(workspace))
-                  .catch((error: unknown) => {
-                    log.warn('skill_catalog_prewarm_failed', {
+                  const initWork = (async () => {
+                    const locale = await readAppDisplayLanguage(deviceEnvironmentFile);
+                    if (backgroundStop.signal.aborted) return;
+                    if (displayLanguage !== locale) {
+                      displayLanguage = locale;
+                      localeGeneration++;
+                      await resumeAgent(context);
+                    }
+                    if (backgroundStop.signal.aborted) return;
+                    await opening?.initialize(context, locale);
+                  })().catch((error: unknown) => {
+                    log.warn('first_run.message_goal_initialization_failed', {
                       errorType: error instanceof Error ? error.name : 'Unknown',
                     });
                   });
+                  const prewarmWork =
+                    nativeRuntime && !backgroundStop.signal.aborted
+                      ? agents
+                          .getDefinition(context)
+                          .then(({ workspace }) =>
+                            backgroundStop.signal.aborted
+                              ? undefined
+                              : prewarmSkillCatalog(workspace),
+                          )
+                          .catch((error: unknown) => {
+                            log.warn('skill_catalog_prewarm_failed', {
+                              errorType: error instanceof Error ? error.name : 'Unknown',
+                            });
+                          })
+                      : Promise.resolve();
+                  void Promise.allSettled([initWork, prewarmWork]).then(() => resolve());
+                });
               });
+              activeAccountSessions.add(task);
+              void task.finally(() => activeAccountSessions.delete(task));
             },
           }
         : {}),
@@ -2807,52 +3135,257 @@ async function startWithProvider(
       }),
     );
     startupPhase(dependencies, 'gateway_listening');
-    if (localRuntimes) await dependencies.startLocalRuntimes?.(localRuntimes);
-    if (!dependencies.authenticate) {
-      enterpriseContextRefresh = startLoop(
-        async () => {
-          for (const owner of [
-            ...(await activeLocalAccounts()).map(accountContext),
-            ...(await accounts.list()),
-          ]) {
-            for (const agent of await agents.list(owner)) {
-              try {
-                const context = await agents.resolve(owner, agent.agentId);
-                await initializeEnterpriseContext(
-                  context,
-                  await agents.getDefinition(context),
-                  dependencies.enterpriseContext,
-                );
-              } catch (error) {
-                log.warn('enterprise_context_initialization_failed', {
+    async function runPostListenBootstrap(signal: AbortSignal): Promise<void> {
+      try {
+        if (signal.aborted) return;
+        if (localRuntimes && dependencies.startLocalRuntimes) {
+          const restoreControl: NonNullable<RuntimeServiceHandle['localRuntimes']> = {
+            connection: localRuntimes.connection,
+            register(profile) {
+              pendingLocalProfiles.add(profile.profileId);
+              localRuntimes.register(profile);
+            },
+          };
+          const localRestore = (async () => {
+            try {
+              await dependencies.startLocalRuntimes!(restoreControl, signal);
+            } catch (error) {
+              if (!dependencies.deferBackgroundResume) throw error;
+              if (!signal.aborted) {
+                log.warn('local_runtimes_start_failed', {
                   errorType: error instanceof Error ? error.name : 'Unknown',
                 });
               }
+            } finally {
+              pendingLocalProfiles.clear();
+              localRuntimesPending = false;
+              if (!signal.aborted && dependencies.deferBackgroundResume) {
+                refreshMigrationHold?.();
+              }
             }
+          })();
+          // Load persisted conversation queues right away in deferred mode so already-configured
+          // profiles (e.g. Codex) can resume and dispatch without waiting for slow managed harnesses.
+          if (
+            dependencies.deferBackgroundResume &&
+            !dependencies.authenticate &&
+            !requiresProfileMigration
+          ) {
+            earlyResume = (async () => {
+              try {
+                const localOwners = (await activeLocalAccounts()).map(accountContext);
+                if (signal.aborted || !localRuntimesPending) return;
+                const registeredOwners = await accounts.list();
+                if (signal.aborted || !localRuntimesPending) return;
+                await Promise.allSettled(
+                  [...localOwners, ...registeredOwners].map(async (owner) => {
+                    if (signal.aborted || !localRuntimesPending) return;
+                    let agentList: Awaited<ReturnType<typeof agents.list>>;
+                    try {
+                      agentList = await agents.list(owner);
+                    } catch {
+                      return;
+                    }
+                    if (signal.aborted || !localRuntimesPending) return;
+                    await Promise.allSettled(
+                      agentList.map(async (agent) => {
+                        try {
+                          const context = await agents.resolve(owner, agent.agentId);
+                          if (signal.aborted || !localRuntimesPending) return;
+                          await plugins.initialize(context);
+                          if (signal.aborted || !localRuntimesPending) return;
+                          const blocked = (await plugins.list(context)).some(
+                            (plugin) =>
+                              plugin.desiredEnabled &&
+                              plugin.state === 'error' &&
+                              plugin.manifest.capabilities?.includes('storage:intercept'),
+                          );
+                          if (!blocked && !signal.aborted && localRuntimesPending) {
+                            await publishNative(context);
+                            if (signal.aborted || !localRuntimesPending) return;
+                            const earlyReady = nativeRuntime
+                              ? await nativeRuntime.resumeConversationsOnly(
+                                  context,
+                                  () => signal.aborted || !localRuntimesPending,
+                                  (profileId) => pendingLocalProfiles.has(profileId),
+                                )
+                              : (await conversations.resume(context), true);
+                            if (earlyReady && !signal.aborted) {
+                              earlyUpgradedScopes.add(dataScopeKey(context.scope));
+                              if (requiresModelUpgrade) refreshMigrationHold?.();
+                            }
+                          }
+                        } catch {
+                          // Full per-agent resume runs again below once local runtimes finish.
+                        }
+                      }),
+                    );
+                  }),
+                );
+              } catch {
+                // Full resume runs again below once local runtimes finish.
+              }
+            })();
           }
-        },
-        24 * 60 * 60 * 1000,
-        'after-completion',
-        'enterprise_context_refresh',
-      );
-      for (const owner of [
-        ...(await activeLocalAccounts()).map(accountContext),
-        ...(await accounts.list()),
-      ]) {
-        for (const agent of await agents.list(owner)) {
-          const context = await agents.resolve(owner, agent.agentId);
-          await publishNative(context);
-          await resumeAgent(context);
+          await localRestore;
+        }
+        if (signal.aborted) return;
+        const drainPendingAuth = Promise.all(
+          [...pendingAuthResumeContexts.values()].map(async (context) => {
+            if (signal.aborted) return;
+            const scopeKey = dataScopeKey(context.scope);
+            try {
+              await resumeAgent(context);
+              migrationFailedScopes.delete(scopeKey);
+            } catch (error) {
+              if (!dependencies.deferBackgroundResume) throw error;
+              migrationFailedScopes.add(scopeKey);
+              log.warn('agent_resume_failed', {
+                errorType: error instanceof Error ? error.name : 'Unknown',
+              });
+            }
+          }),
+        );
+        const drainDefaultAccounts = !dependencies.authenticate
+          ? (async () => {
+              enterpriseContextRefresh = startLoop(
+                async () => {
+                  if (signal.aborted) return;
+                  const localOwners = (await activeLocalAccounts()).map(accountContext);
+                  if (signal.aborted) return;
+                  const registeredOwners = await accounts.list();
+                  for (const owner of [...localOwners, ...registeredOwners]) {
+                    if (signal.aborted) return;
+                    const agentList = await agents.list(owner);
+                    if (signal.aborted) return;
+                    for (const agent of agentList) {
+                      if (signal.aborted) return;
+                      try {
+                        const context = await agents.resolve(owner, agent.agentId);
+                        if (signal.aborted) return;
+                        const definition = await agents.getDefinition(context);
+                        if (signal.aborted) return;
+                        await initializeEnterpriseContext(
+                          context,
+                          definition,
+                          dependencies.enterpriseContext,
+                        );
+                      } catch (error) {
+                        log.warn('enterprise_context_initialization_failed', {
+                          errorType: error instanceof Error ? error.name : 'Unknown',
+                        });
+                      }
+                    }
+                  }
+                },
+                24 * 60 * 60 * 1000,
+                'after-completion',
+                'enterprise_context_refresh',
+              );
+              if (signal.aborted) return;
+              const localOwners = (await activeLocalAccounts()).map(accountContext);
+              if (signal.aborted) return;
+              const registeredOwners = await accounts.list();
+              const runOwnerResume = async (owner: AccountRequestContext) => {
+                if (signal.aborted) return;
+                const ownerKey = `${owner.scope.tenantId}\n${owner.scope.accountId}`;
+                let agentList: Awaited<ReturnType<typeof agents.list>>;
+                try {
+                  agentList = await agents.list(owner);
+                  migrationFailedOwners.delete(ownerKey);
+                } catch (error) {
+                  if (!dependencies.deferBackgroundResume) throw error;
+                  migrationFailedOwners.add(ownerKey);
+                  log.warn('agent_resume_failed', {
+                    errorType: error instanceof Error ? error.name : 'Unknown',
+                  });
+                  return;
+                }
+                if (signal.aborted) return;
+                const runAgentResume = async (agent: (typeof agentList)[number]) => {
+                  if (signal.aborted) return;
+                  let scopeKey: string | undefined;
+                  try {
+                    const context = await agents.resolve(owner, agent.agentId);
+                    scopeKey = dataScopeKey(context.scope);
+                    if (signal.aborted) return;
+                    await publishNative(context);
+                    if (signal.aborted) return;
+                    await resumeAgent(context);
+                    migrationFailedScopes.delete(scopeKey);
+                  } catch (error) {
+                    if (!dependencies.deferBackgroundResume) throw error;
+                    if (scopeKey) migrationFailedScopes.add(scopeKey);
+                    else migrationFailedOwners.add(ownerKey);
+                    log.warn('agent_resume_failed', {
+                      errorType: error instanceof Error ? error.name : 'Unknown',
+                    });
+                  }
+                };
+                if (dependencies.deferBackgroundResume) {
+                  await Promise.all(agentList.map(runAgentResume));
+                } else {
+                  for (const agent of agentList) await runAgentResume(agent);
+                }
+              };
+              const owners = [...localOwners, ...registeredOwners];
+              if (dependencies.deferBackgroundResume) {
+                await Promise.all(owners.map(runOwnerResume));
+              } else {
+                for (const owner of owners) await runOwnerResume(owner);
+              }
+            })()
+          : Promise.resolve();
+        await Promise.all([drainPendingAuth, drainDefaultAccounts]);
+        if (signal.aborted) return;
+        startupPhase(dependencies, 'post_listen_ready');
+      } catch (error) {
+        if (!dependencies.deferBackgroundResume) throw error;
+        migrationFailedGlobal = true;
+        log.warn('post_listen_bootstrap_failed', {
+          errorType: error instanceof Error ? error.name : 'Unknown',
+        });
+      } finally {
+        pendingLocalProfiles.clear();
+        localRuntimesPending = false;
+        postRestoreMigrationPending = false;
+        if (!signal.aborted && dependencies.deferBackgroundResume) {
+          refreshMigrationHold?.();
         }
       }
     }
-    if (nativeRuntime || dependencies.ingestion)
-      await writeRuntimeState(config.storage.dataRoot, gateway.url);
+    const publishReadyFiles = async () => {
+      if (!dependencies.authenticate && config.accounts.length === 1) {
+        const [localAccount] = await activeLocalAccounts();
+        if (localAccount) {
+          const context = await agents.resolve(accountContext(localAccount), 'default');
+          await publishDesktopConnection(context);
+        }
+      }
+      if (nativeRuntime || dependencies.ingestion)
+        await writeRuntimeState(config.storage.dataRoot, gateway!.url);
+    };
+    if (dependencies.deferBackgroundResume) {
+      await publishReadyFiles();
+      // In deferred mode, hh.ready signals that the HTTP gateway, desktop-connection.json,
+      // and runtime-state.json are ready; local runtime restore, enterprise context refresh,
+      // native bridge publication, and channel/schedule/conversation resumption run in background.
+      backgroundResume = new Promise<void>((resolve) => {
+        setImmediate(() => {
+          void runPostListenBootstrap(backgroundStop.signal).then(resolve, resolve);
+        });
+      });
+    } else {
+      backgroundResume = runPostListenBootstrap(backgroundStop.signal);
+      await backgroundResume;
+      await publishReadyFiles();
+    }
     return {
       url: gateway.url,
       ...(localRuntimes ? { localRuntimes } : {}),
       ...(nativeRuntime ? { tryPauseForRestart: nativeRuntime.tryPauseForRestart } : {}),
       beginStorageRestart() {
+        backgroundStop.abort();
         defaultSkillSyncStop.abort();
       },
       storage: {
@@ -2862,9 +3395,27 @@ async function startWithProvider(
       },
       stop() {
         stopping ??= (async () => {
+          backgroundStop.abort();
           defaultSkillSyncStop.abort();
+          conversations.setStartupHold?.(true);
+          nativeRuntime?.beginClose();
           const failures: unknown[] = [];
           for (const [stage, close] of [
+            [
+              'background_resume',
+              () =>
+                bounded(
+                  Promise.allSettled([
+                    ...(backgroundResume ? [backgroundResume] : []),
+                    ...(earlyResume ? [earlyResume] : []),
+                  ]),
+                  2_000,
+                ),
+            ],
+            [
+              'account_sessions',
+              () => bounded(Promise.allSettled([...activeAccountSessions]), 2_000),
+            ],
             ['external_login', () => externalLogin?.close()],
             ['browser_companion', () => browserConnection?.close() ?? Promise.resolve()],
             ['gateway', () => gateway!.close()],
@@ -2909,7 +3460,24 @@ async function startWithProvider(
       },
     };
   } catch (error) {
+    backgroundStop.abort();
     defaultSkillSyncStop.abort();
+    conversations.setStartupHold?.(true);
+    nativeRuntime?.beginClose();
+    try {
+      await bounded(
+        Promise.allSettled([
+          ...(backgroundResume ? [backgroundResume] : []),
+          ...(earlyResume ? [earlyResume] : []),
+        ]),
+        2_000,
+      );
+      await bounded(Promise.allSettled([...activeAccountSessions]), 2_000);
+    } catch (cleanupError) {
+      log.error('runtime_service.cleanup_failed', {
+        errorType: cleanupError instanceof Error ? cleanupError.name : 'Unknown',
+      });
+    }
     externalLogin?.close();
     for (const close of [
       () => browserConnection?.close() ?? Promise.resolve(),
@@ -2940,6 +3508,46 @@ async function startWithProvider(
       }
     }
     throw error;
+  }
+}
+
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void work.catch(() => {});
+    return Promise.reject(new ApplicationError('unavailable', 'Runtime service is shutting down'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void work.catch(() => {});
+      reject(new ApplicationError('unavailable', 'Runtime service is shutting down'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function bounded(work: Promise<unknown> | undefined, timeoutMs: number): Promise<void> {
+  if (!work) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

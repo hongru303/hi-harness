@@ -247,7 +247,9 @@ const mime: Record<string, string> = {
 export async function loadInstalledPlugins(
   filename: string,
   resolvePackage: (specifier: string) => string,
+  options?: { loadPets?: boolean | undefined },
 ): Promise<InstalledPlugins> {
+  const loadPets = options?.loadPets ?? true;
   const text = await readLocalConfigText(filename);
   let value: unknown;
   try {
@@ -261,11 +263,13 @@ export async function loadInstalledPlugins(
   const all = parsed.data.plugins;
   if (new Set(all.map((entry) => entry.manifest.id)).size !== all.length)
     throw new Error('Duplicate installed plugin ID');
-  const pets = await prepareInstalledPets(
-    all.filter((entry) => !('module' in entry)),
-    dirname(filename),
-    parsed.data.desktop?.defaultPetId,
-  );
+  const pets = loadPets
+    ? await prepareInstalledPets(
+        all.filter((entry) => !('module' in entry)),
+        dirname(filename),
+        parsed.data.desktop?.defaultPetId,
+      )
+    : undefined;
   const entries = all
     .filter((entry) => 'module' in entry)
     .map((entry) => ({
@@ -387,14 +391,17 @@ export async function loadInstalledPlugins(
     entries.filter((entry) => entry.manifest.kind === kind && entry.manifest.contractVersion === 1);
   return {
     register(registry) {
-      pets.register(registry);
+      pets?.register(registry);
       for (const entry of entries)
         registry.register({
           manifest: entry.manifest,
           installation: () => ({ ...statuses.get(entry.manifest.id)! }),
         });
     },
-    pets: (registry) => pets.port(registry),
+    pets: (registry) => {
+      if (!pets) throw new Error('Installed plugin catalog loaded without pets');
+      return pets.port(registry);
+    },
     async storages(isEnabled = () => true): Promise<StoragePluginRegistration[]> {
       const storageEntries = entries.filter(
         (entry) => entry.manifest.kind === 'storage' && isEnabled(entry.manifest.id),

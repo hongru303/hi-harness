@@ -69,7 +69,7 @@ export async function prepareDesktop(
     await prepareAgentWorkspace(join(directory, child));
   const configFile = join(directory, 'hh.json');
   const config = (await readJson(configFile)) as HhConfigFile | undefined;
-  const installed = await installedPlugins();
+  const installed = await installedPlugins(undefined, { loadPets: false });
   const providers = installed.desktopDecisions();
   if (config === undefined) {
     const initialConfig: HhConfigFile = {
@@ -199,7 +199,7 @@ export async function saveDesktopSettings(
   if (!parsed.success) throw new Error('desktop_settings_invalid');
   const { settings, token } = parsed.data;
   const { enabled, tokenEnv } = settings.decision;
-  const installed = await installedPlugins();
+  const installed = await installedPlugins(undefined, { loadPets: false });
   const contribution = installed
     .desktopDecisions()
     .find((item) => item.providerId === settings.decision.provider);

@@ -1,5 +1,5 @@
 import { recoveryMessageLimit } from './recovery-history.js';
-import { observePreparation } from '@hh/observability';
+import { createLogger, observePreparation } from '@hh/observability';
 import { traceServiceObject } from './spans.js';
 import { parseCardResult } from '@hh/contracts';
 import { createPromptService } from '@hh/prompts';
@@ -351,8 +351,158 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       return false;
     }
   };
+  const runtimeLog = createLogger('conversation-runtime');
   const live = new Map<string, LiveSession>();
-  const openings = new Map<string, Promise<ConversationSession>>();
+  let closed = false;
+  let closingStarted = false;
+  let closing: Promise<void> | undefined;
+  const generations = new Map<string, number>();
+  const selectionChains = new Map<string, Promise<unknown>>();
+  const openings = new Map<
+    string,
+    {
+      promise: Promise<ConversationSession | undefined>;
+      background: boolean;
+      generation?: number;
+      cancel?: () => void;
+    }
+  >();
+  const prewarms = new Map<string, Promise<void>>();
+  const stalePrewarmAbort = new Error('stale_prewarm_abort');
+  const isRevisionConflict = (error: unknown) =>
+    error instanceof ApplicationError &&
+    error.code === 'conflict' &&
+    error.message === 'revision_conflict';
+  const nextGeneration = (key: string) => {
+    const next = (generations.get(key) ?? 0) + 1;
+    generations.set(key, next);
+    return next;
+  };
+  const invalidateBackgroundOpening = (targetKey: string) => {
+    const next = nextGeneration(targetKey);
+    const entry = openings.get(targetKey);
+    if (entry?.background) {
+      openings.delete(targetKey);
+      entry.cancel?.();
+    }
+    return next;
+  };
+  function serializeSelection<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
+    const previous = selectionChains.get(key) ?? Promise.resolve();
+    const current = previous.then(fn, fn);
+    const tracked = current.finally(() => {
+      if (selectionChains.get(key) === tracked) selectionChains.delete(key);
+    });
+    // Prevent unhandled rejections on the chain link itself; callers await `current`.
+    void tracked.catch(() => {});
+    selectionChains.set(key, tracked);
+    return current;
+  }
+  type RuntimeSelectionRecord = {
+    profileId: string;
+    model?: import('@hh/contracts').RuntimeModelSelection;
+    permission?: import('@hh/contracts').RuntimePermission;
+  };
+  type GoalModelSelectionRecord = {
+    profileId: string;
+    model?: import('@hh/contracts').RuntimeModelSelection;
+  };
+  interface ExpectedSelection {
+    profileId: string;
+    model?: import('@hh/contracts').RuntimeModelSelection;
+    permission?: import('@hh/contracts').RuntimePermission;
+  }
+  interface BackgroundOpenOptions {
+    expectedGeneration: number;
+    expectedSelection: ExpectedSelection;
+    conversation: ConversationView;
+  }
+  const sameModelSelection = (
+    a?: import('@hh/contracts').RuntimeModelSelection,
+    b?: import('@hh/contracts').RuntimeModelSelection,
+  ) =>
+    a?.id === b?.id &&
+    a?.provider === b?.provider &&
+    a?.configurationId === b?.configurationId &&
+    a?.accountProviderId === b?.accountProviderId &&
+    a?.reasoningEffort === b?.reasoningEffort;
+  async function assertExpectedSelectionInTx(
+    tx: StorageTransaction,
+    conversation: ConversationView,
+    id: string,
+    expected: ExpectedSelection,
+  ): Promise<void> {
+    if (conversation.purpose === 'history') {
+      const legacy = (await tx.get<RuntimeSelectionRecord>('conversation-runtime-selection', id))
+        ?.value;
+      const profileId =
+        legacy?.profileId ??
+        conversation.historySession?.profileId ??
+        conversation.runtimeProfileId;
+      if (
+        profileId !== expected.profileId ||
+        !sameModelSelection(legacy?.model, expected.model) ||
+        legacy?.permission !== expected.permission
+      )
+        throw stalePrewarmAbort;
+      return;
+    }
+    const shared = (await tx.get<RuntimeSelectionRecord>('agent-runtime-selection', 'default'))
+      ?.value;
+    let base = shared;
+    if (!base) {
+      const legacy = (await tx.get<RuntimeSelectionRecord>('conversation-runtime-selection', id))
+        ?.value;
+      if (legacy) base = legacy;
+      else {
+        const storedView = (await tx.get<ConversationView>('conversation-views', id))?.value;
+        if (storedView?.runtimeProfileId) {
+          base = {
+            profileId: storedView.runtimeProfileId,
+            ...(storedView.runtimeModel ? { model: storedView.runtimeModel } : {}),
+            ...(storedView.runtimePermission ? { permission: storedView.runtimePermission } : {}),
+          };
+        }
+      }
+      if (!base && conversation.purpose === 'goal') {
+        const mainView = (
+          await tx.conversationRows<ConversationView>({ kind: 'views', main: true, limit: 1 })
+        )[0]?.value;
+        if (mainView) {
+          const mainLegacy = (
+            await tx.get<RuntimeSelectionRecord>(
+              'conversation-runtime-selection',
+              mainView.conversationId,
+            )
+          )?.value;
+          if (mainLegacy) base = mainLegacy;
+          else if (mainView.runtimeProfileId) {
+            base = {
+              profileId: mainView.runtimeProfileId,
+              ...(mainView.runtimeModel ? { model: mainView.runtimeModel } : {}),
+              ...(mainView.runtimePermission ? { permission: mainView.runtimePermission } : {}),
+            };
+          }
+        }
+      }
+    }
+    const goalSelection =
+      conversation.purpose === 'goal'
+        ? (await tx.get<GoalModelSelectionRecord>('goal-runtime-model', id))?.value
+        : undefined;
+    const profileId = base?.profileId;
+    const model =
+      conversation.purpose === 'goal' && goalSelection && goalSelection.profileId === profileId
+        ? goalSelection.model
+        : base?.model;
+    const permission = base?.permission;
+    if (
+      profileId !== expected.profileId ||
+      !sameModelSelection(model, expected.model) ||
+      permission !== expected.permission
+    )
+      throw stalePrewarmAbort;
+  }
   const identity = (context: RequestContext, id: string) =>
     JSON.stringify([dataScopeKey(context.scope), id]);
   const backgroundKey = (context: RequestContext, runId: string) =>
@@ -403,31 +553,428 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       return entry;
     return undefined;
   }
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  };
+  function createDeferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    void promise.catch(() => {});
+    return { promise, resolve, reject };
+  }
+  const waitForOpening = (entry: {
+    promise: Promise<ConversationSession | undefined>;
+    background: boolean;
+  }) => (entry.background ? entry.promise.catch(() => undefined) : entry.promise);
+
+  const buildSessionView = (
+    session: RuntimeSession,
+    profileId: string,
+    pack: ConversationRunRequest['context'],
+  ): ConversationSession => ({
+    sessionId: session.runtimeSessionId,
+    nativeSessionId: session.nativeSessionId,
+    ...(session.nativeSessionVersion ? { nativeSessionVersion: session.nativeSessionVersion } : {}),
+    kind: session.kind,
+    profileId,
+    ...(pack.runtime?.model ? { model: pack.runtime.model } : {}),
+    ...(pack.runtime?.permission ? { permission: pack.runtime.permission } : {}),
+    createdAt: now(),
+  });
+
+  const buildLiveSession = (
+    adapter: RuntimeAdapter,
+    session: RuntimeSession,
+    view: ConversationSession,
+    principalId: string,
+    releaseAfterRun: boolean,
+    configuration: string,
+    pack: ConversationRunRequest['context'],
+  ): LiveSession => ({
+    adapter,
+    session,
+    view,
+    principalId,
+    releaseAfterRun,
+    configuration,
+    configurationWithoutModel: runtimeSessionConfigurationKey(pack.runtime, false),
+    configurationWithoutSystemPrompt: runtimeSessionConfigurationKey(pack.runtime, true, false),
+  });
+
+  async function appendSessionHistoryTx(
+    tx: StorageTransaction,
+    id: string,
+    view: ConversationSession,
+  ): Promise<void> {
+    const previous = await tx.get<ConversationSession[]>(sessionsCollection, id);
+    const history = previous?.value ?? [];
+    const last = history.at(-1);
+    if (last && !last.endedAt) last.endedAt = view.createdAt;
+    history.push(view);
+    await tx.put(sessionsCollection, {
+      id,
+      expectedRevision: previous?.revision ?? null,
+      value: history,
+    });
+  }
+
   async function open(
     context: RequestContext,
     id: string,
     profileId: string,
     pack: ConversationRunRequest['context'],
     freshRunId?: string,
-  ): Promise<ConversationSession> {
+  ): Promise<ConversationSession>;
+  async function open(
+    context: RequestContext,
+    id: string,
+    profileId: string,
+    pack: ConversationRunRequest['context'],
+    freshRunId: string | undefined,
+    background: BackgroundOpenOptions,
+  ): Promise<ConversationSession | undefined>;
+  async function open(
+    context: RequestContext,
+    id: string,
+    profileId: string,
+    pack: ConversationRunRequest['context'],
+    freshRunId?: string,
+    background?: BackgroundOpenOptions,
+  ): Promise<ConversationSession | undefined> {
+    const startedAt = performance.now();
     const key = freshRunId ? backgroundKey(context, freshRunId) : identity(context, id);
-    const opening = openings.get(key);
-    if (opening) {
-      await opening;
-      return open(context, id, profileId, pack, freshRunId);
-    }
-    const current = live.get(key);
     const configuration = runtimeSessionConfigurationKey(pack.runtime);
-    if (
-      current?.view.profileId === profileId &&
-      current.adapter.isCurrent?.() !== false &&
-      !current.unconfirmedRunId &&
-      !current.promptUpdateUnconfirmed &&
-      current.principalId === context.principalId &&
-      current.configuration === configuration
-    )
-      return current.view;
-    const pending = (async () => {
+    const isReusable = (current: LiveSession | undefined): current is LiveSession =>
+      Boolean(
+        current &&
+          current.view.profileId === profileId &&
+          current.adapter.isCurrent?.() !== false &&
+          !current.unconfirmedRunId &&
+          !current.promptUpdateUnconfirmed &&
+          current.principalId === context.principalId &&
+          current.configuration === configuration,
+      );
+
+    async function acquireAndCreate(
+      conversation: ConversationView,
+      binding: ConversationView['historySession'] | ConversationSession | undefined,
+      historyRoot: ConversationView['historySession'] | undefined,
+      aborted: () => boolean,
+      onAbortBeforeCreate: () => void,
+    ) {
+      const selectedProfile = profile(context, profileId);
+      const route = await historyRoute(context, conversation, profileId, binding?.nativeSessionId);
+      if (aborted()) {
+        onAbortBeforeCreate();
+        return undefined;
+      }
+      const acquireStart = performance.now();
+      const adapter = await options.runtimes.acquire(context, selectedProfile, {
+        conversationId: id,
+        ...(route === 'native'
+          ? {
+              nativeSession: true,
+              ...(binding ? { nativeSessionId: binding.nativeSessionId } : {}),
+            }
+          : {}),
+        ...(pack.runtime?.model ? { model: pack.runtime.model } : {}),
+      });
+      const acquireMs = Math.round(performance.now() - acquireStart);
+      if (aborted()) {
+        onAbortBeforeCreate();
+        return undefined;
+      }
+      const createStart = performance.now();
+      const session = await adapter.createSession({
+        sessionBindingId: freshRunId ?? id,
+        ...(conversation.sidechatOrigin ? { sidechatOrigin: conversation.sidechatOrigin } : {}),
+        purpose:
+          conversation.purpose === 'goal'
+            ? 'goal_run'
+            : conversation.purpose === 'history'
+              ? 'sidechat'
+              : 'conversation',
+        context: pack,
+        tools: [],
+        ...(historyRoot ? { nativeHistoryRootId: historyRoot.nativeSessionId } : {}),
+        ...(binding
+          ? {
+              nativeSessionId: binding.nativeSessionId,
+              ...(binding.nativeSessionVersion
+                ? { nativeSessionVersion: binding.nativeSessionVersion }
+                : {}),
+            }
+          : {}),
+      });
+      const createSessionMs = Math.round(performance.now() - createStart);
+      return {
+        selectedProfile,
+        adapter,
+        session,
+        acquireMs,
+        createSessionMs,
+      };
+    }
+
+    if (background) {
+      const { expectedGeneration, expectedSelection } = background;
+      const isStale = () => closed || closingStarted || generations.get(key) !== expectedGeneration;
+      const claim = await serializeSelection(key, () => {
+        if (isStale()) return undefined;
+        const existingOpening = openings.get(key);
+        if (existingOpening) {
+          if (!existingOpening.background || existingOpening.generation === generations.get(key)) {
+            return undefined;
+          }
+          openings.delete(key);
+          existingOpening.cancel?.();
+        }
+        const current = live.get(key);
+        if (isReusable(current)) return { reuseView: current.view } as const;
+        const deferred = createDeferred<ConversationSession | undefined>();
+        let cancelled = false;
+        const cancel = () => {
+          if (cancelled) return;
+          cancelled = true;
+          deferred.resolve(undefined);
+        };
+        openings.set(key, {
+          promise: deferred.promise,
+          background: true,
+          generation: expectedGeneration,
+          cancel,
+        });
+        return { deferred } as const;
+      });
+      if (!claim) {
+        runtimeLog.info('conversation.open', {
+          background: true,
+          outcome: 'skipped',
+          reused: false,
+          stale: true,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+        return undefined;
+      }
+      if ('reuseView' in claim) {
+        runtimeLog.info('conversation.open', {
+          background: true,
+          profileKind: claim.reuseView.kind,
+          outcome: 'reused',
+          reused: true,
+          stale: false,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+        return claim.reuseView;
+      }
+      const claimed = claim.deferred;
+      const releaseOpening = () => {
+        if (openings.get(key)?.promise === claimed.promise) openings.delete(key);
+      };
+      let settled = false;
+      let profileKind = '';
+      let acquireMs = 0;
+      let createSessionMs = 0;
+      let commitMs = 0;
+      try {
+        if (isStale()) return undefined;
+        const conversation = background.conversation;
+        if (isStale() || conversation.purpose === 'history') return undefined;
+        const created = await acquireAndCreate(
+          conversation,
+          conversation.historySession,
+          undefined,
+          isStale,
+          () => {},
+        );
+        if (!created) return undefined;
+        const { selectedProfile, adapter, session } = created;
+        profileKind = selectedProfile.kind;
+        acquireMs = created.acquireMs;
+        createSessionMs = created.createSessionMs;
+        if (isStale()) {
+          await adapter.closeSession(session).catch(() => {});
+          runtimeLog.info('conversation.open', {
+            background: true,
+            profileKind,
+            outcome: 'stale_closed',
+            reused: false,
+            stale: true,
+            acquireMs,
+            createSessionMs,
+            elapsedMs: Math.round(performance.now() - startedAt),
+          });
+          return undefined;
+        }
+        const view = buildSessionView(session, profileId, pack);
+        let committed = false;
+        const commitStart = performance.now();
+        try {
+          committed = await serializeSelection(key, async () => {
+            if (isStale()) return false;
+            await options.storage.transaction(context, async (tx) => {
+              if (isStale()) throw stalePrewarmAbort;
+              await assertExpectedSelectionInTx(tx, conversation, id, expectedSelection);
+              await appendSessionHistoryTx(tx, id, view);
+              if (isStale()) throw stalePrewarmAbort;
+            });
+            if (closed || closingStarted || generations.get(key) !== expectedGeneration)
+              return false;
+            const previousLive = live.get(key);
+            live.set(
+              key,
+              buildLiveSession(
+                adapter,
+                session,
+                view,
+                context.principalId,
+                false,
+                configuration,
+                pack,
+              ),
+            );
+            if (previousLive && !previousLive.unconfirmedRunId) {
+              await previousLive.adapter.closeSession(previousLive.session).catch(() => {});
+            }
+            // Release opening atomically before yielding `serializeSelection` so a queued `choose`
+            // sees an empty `openings` slot when its own prewarm starts.
+            releaseOpening();
+            settled = true;
+            claimed.resolve(view);
+            return true;
+          });
+        } catch (error) {
+          commitMs = Math.round(performance.now() - commitStart);
+          await adapter.closeSession(session).catch(() => {});
+          if (error === stalePrewarmAbort || isRevisionConflict(error)) {
+            runtimeLog.info('conversation.open', {
+              background: true,
+              profileKind,
+              outcome: isRevisionConflict(error) ? 'revision_conflict' : 'stale_aborted',
+              reused: false,
+              stale: true,
+              acquireMs,
+              createSessionMs,
+              commitMs,
+              elapsedMs: Math.round(performance.now() - startedAt),
+            });
+            return undefined;
+          }
+          throw error;
+        }
+        commitMs = Math.round(performance.now() - commitStart);
+        if (!committed) {
+          await adapter.closeSession(session).catch(() => {});
+          runtimeLog.info('conversation.open', {
+            background: true,
+            profileKind,
+            outcome: 'stale_after_commit',
+            reused: false,
+            stale: true,
+            acquireMs,
+            createSessionMs,
+            commitMs,
+            elapsedMs: Math.round(performance.now() - startedAt),
+          });
+          return undefined;
+        }
+        runtimeLog.info('conversation.open', {
+          background: true,
+          profileKind,
+          outcome: 'created',
+          reused: false,
+          stale: false,
+          acquireMs,
+          createSessionMs,
+          commitMs,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+        return view;
+      } catch (error) {
+        releaseOpening();
+        settled = true;
+        claimed.reject(error);
+        runtimeLog.warn('conversation.open', {
+          background: true,
+          ...(profileKind ? { profileKind } : {}),
+          outcome: 'error',
+          reused: false,
+          stale: false,
+          acquireMs,
+          createSessionMs,
+          commitMs,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          errorType: error instanceof Error ? error.name : 'Unknown',
+        });
+        throw error;
+      } finally {
+        releaseOpening();
+        if (!settled) {
+          settled = true;
+          claimed.resolve(undefined);
+        }
+      }
+    }
+
+    let claimed: Deferred<ConversationSession | undefined>;
+    while (true) {
+      const existing = openings.get(key);
+      if (existing && (!existing.background || existing.generation === generations.get(key))) {
+        await waitForOpening(existing);
+        continue;
+      }
+      const gate = await serializeSelection(key, () => {
+        if (closed) throw new ApplicationError('unavailable', 'Conversation runtime closed');
+        const raced = openings.get(key);
+        if (raced) {
+          if (!raced.background || raced.generation === generations.get(key)) {
+            return { waitFor: raced } as const;
+          }
+          openings.delete(key);
+          raced.cancel?.();
+        }
+        const current = live.get(key);
+        if (isReusable(current)) return { reuseView: current.view } as const;
+        nextGeneration(key);
+        const deferred = createDeferred<ConversationSession | undefined>();
+        openings.set(key, { promise: deferred.promise, background: false });
+        return { claimed: deferred } as const;
+      });
+      if ('reuseView' in gate) {
+        runtimeLog.info('conversation.open', {
+          background: false,
+          profileKind: gate.reuseView.kind,
+          outcome: 'reused',
+          reused: true,
+          stale: false,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
+        return gate.reuseView;
+      }
+      if ('waitFor' in gate) {
+        await waitForOpening(gate.waitFor);
+        continue;
+      }
+      claimed = gate.claimed;
+      break;
+    }
+
+    const releaseOpening = () => {
+      if (openings.get(key)?.promise === claimed.promise) openings.delete(key);
+    };
+    let profileKind = '';
+    let acquireMs = 0;
+    let createSessionMs = 0;
+    let commitMs = 0;
+    try {
+      if (closed) throw new ApplicationError('unavailable', 'Conversation runtime closed');
+      const current = live.get(key);
       const conversation = await conversations.get(context, id);
       if (
         conversation.purpose === 'history' &&
@@ -441,13 +988,19 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
         );
         if (result.state === 'unknown_outcome') throw new Error(unconfirmedExecution);
         delete current.unconfirmedRunId;
-        if (
-          current.view.profileId === profileId &&
-          current.adapter.isCurrent?.() !== false &&
-          current.principalId === context.principalId &&
-          current.configuration === configuration
-        )
+        if (isReusable(current)) {
+          releaseOpening();
+          claimed.resolve(current.view);
+          runtimeLog.info('conversation.open', {
+            background: false,
+            profileKind: current.view.kind,
+            outcome: 'reconciled',
+            reused: true,
+            stale: false,
+            elapsedMs: Math.round(performance.now() - startedAt),
+          });
           return current.view;
+        }
       }
       const canReuse =
         current?.view.profileId === profileId &&
@@ -500,6 +1053,16 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
           true,
           false,
         );
+        releaseOpening();
+        claimed.resolve(view);
+        runtimeLog.info('conversation.open', {
+          background: false,
+          profileKind: view.kind,
+          outcome: 'model_updated',
+          reused: true,
+          stale: false,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
         return view;
       }
       if (
@@ -519,9 +1082,20 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
         }
         current.configuration = configuration;
         current.configurationWithoutModel = runtimeSessionConfigurationKey(pack.runtime, false);
+        releaseOpening();
+        claimed.resolve(current.view);
+        runtimeLog.info('conversation.open', {
+          background: false,
+          profileKind: current.view.kind,
+          outcome: 'prompt_updated',
+          reused: true,
+          stale: false,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        });
         return current.view;
       }
       const selectedProfile = profile(context, profileId);
+      profileKind = selectedProfile.kind;
       const historyRoot =
         selectedProfile.kind === 'codex' ? conversation.historySession : undefined;
       const lastHistoryBinding =
@@ -531,89 +1105,91 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
           ? (await sessionHistory(context, id)).at(-1)
           : undefined;
       const binding = freshRunId ? undefined : (lastHistoryBinding ?? conversation.historySession);
-      const route = await historyRoute(context, conversation, profileId, binding?.nativeSessionId);
-      const adapter = await options.runtimes.acquire(context, selectedProfile, {
-        conversationId: id,
-        ...(route === 'native'
-          ? {
-              nativeSession: true,
-              ...(binding ? { nativeSessionId: binding.nativeSessionId } : {}),
-            }
-          : {}),
-        ...(pack.runtime?.model ? { model: pack.runtime.model } : {}),
-      });
-      const session = await adapter.createSession({
-        sessionBindingId: freshRunId ?? id,
-        ...(conversation.sidechatOrigin ? { sidechatOrigin: conversation.sidechatOrigin } : {}),
-        purpose:
-          conversation.purpose === 'goal'
-            ? 'goal_run'
-            : conversation.purpose === 'history'
-              ? 'sidechat'
-              : 'conversation',
-        context: pack,
-        tools: [],
-        ...(historyRoot ? { nativeHistoryRootId: historyRoot.nativeSessionId } : {}),
-        ...(binding
-          ? {
-              nativeSessionId: binding.nativeSessionId,
-              ...(binding.nativeSessionVersion
-                ? { nativeSessionVersion: binding.nativeSessionVersion }
-                : {}),
-            }
-          : {}),
-      });
-      const view: ConversationSession = {
-        sessionId: session.runtimeSessionId,
-        nativeSessionId: session.nativeSessionId,
-        ...(session.nativeSessionVersion
-          ? { nativeSessionVersion: session.nativeSessionVersion }
-          : {}),
-        kind: session.kind,
-        profileId,
-        ...(pack.runtime?.model ? { model: pack.runtime.model } : {}),
-        ...(pack.runtime?.permission ? { permission: pack.runtime.permission } : {}),
-        createdAt: now(),
-      };
+      const created = (await acquireAndCreate(
+        conversation,
+        binding,
+        historyRoot,
+        () => closed,
+        () => {
+          throw new ApplicationError('unavailable', 'Conversation runtime closed');
+        },
+      ))!;
+      const { adapter, session } = created;
+      acquireMs = created.acquireMs;
+      createSessionMs = created.createSessionMs;
+      if (closed) {
+        await adapter.closeSession(session).catch(() => {});
+        throw new ApplicationError('unavailable', 'Conversation runtime closed');
+      }
+      const view = buildSessionView(session, profileId, pack);
+      const commitStart = performance.now();
       try {
-        if (!freshRunId)
-          await options.storage.transaction(context, async (tx) => {
-            const previous = await tx.get<ConversationSession[]>(sessionsCollection, id);
-            const history = previous?.value ?? [];
-            const last = history.at(-1);
-            if (last && !last.endedAt) last.endedAt = view.createdAt;
-            history.push(view);
-            await tx.put(sessionsCollection, {
-              id,
-              expectedRevision: previous?.revision ?? null,
-              value: history,
-            });
-          });
+        if (!freshRunId) {
+          await options.storage.transaction(context, (tx) => appendSessionHistoryTx(tx, id, view));
+        }
       } catch (error) {
-        await adapter.closeSession(session);
+        await adapter.closeSession(session).catch(() => {});
         throw error;
       }
-      live.set(key, {
-        adapter,
-        session,
-        view,
-        principalId: context.principalId,
-        releaseAfterRun:
-          Boolean(freshRunId) ||
-          (conversation.purpose === 'history' &&
-            (session.kind === 'codex' || session.kind === 'pi')),
-        configuration,
-        configurationWithoutModel: runtimeSessionConfigurationKey(pack.runtime, false),
-        configurationWithoutSystemPrompt: runtimeSessionConfigurationKey(pack.runtime, true, false),
+      commitMs = Math.round(performance.now() - commitStart);
+      const releaseAfterRun =
+        Boolean(freshRunId) ||
+        (conversation.purpose === 'history' && (session.kind === 'codex' || session.kind === 'pi'));
+      const replaced = await serializeSelection(key, () => {
+        if (closed) return { aborted: true } as const;
+        const previousLive = live.get(key);
+        live.set(
+          key,
+          buildLiveSession(
+            adapter,
+            session,
+            view,
+            context.principalId,
+            releaseAfterRun,
+            configuration,
+            pack,
+          ),
+        );
+        return { aborted: false, previousLive } as const;
       });
-      if (current && !current.unconfirmedRunId) await current.adapter.closeSession(current.session);
+      if (replaced.aborted) {
+        await adapter.closeSession(session).catch(() => {});
+        throw new ApplicationError('unavailable', 'Conversation runtime closed');
+      }
+      if (replaced.previousLive && !replaced.previousLive.unconfirmedRunId)
+        await replaced.previousLive.adapter.closeSession(replaced.previousLive.session);
+      releaseOpening();
+      claimed.resolve(view);
+      runtimeLog.info('conversation.open', {
+        background: false,
+        profileKind,
+        outcome: 'created',
+        reused: false,
+        stale: false,
+        acquireMs,
+        createSessionMs,
+        commitMs,
+        elapsedMs: Math.round(performance.now() - startedAt),
+      });
       return view;
-    })();
-    openings.set(key, pending);
-    try {
-      return await pending;
+    } catch (error) {
+      releaseOpening();
+      claimed.reject(error);
+      runtimeLog.warn('conversation.open', {
+        background: false,
+        ...(profileKind ? { profileKind } : {}),
+        outcome: 'error',
+        reused: false,
+        stale: false,
+        acquireMs,
+        createSessionMs,
+        commitMs,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      });
+      throw error;
     } finally {
-      openings.delete(key);
+      releaseOpening();
     }
   }
   function reportError(context: RequestContext, runtime: string, scene: string, error: unknown) {
@@ -1781,6 +2357,9 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
     model?: import('@hh/contracts').RuntimeModelSelection | null,
     permission?: import('@hh/contracts').RuntimePermission | null,
   ) {
+    if (closed) throw new ApplicationError('unavailable', 'Conversation runtime closed');
+    const startedAt = performance.now();
+    const key = identity(context, id);
     const selectedProfile = profile(context, profileId);
     if (permission != null && !['codex', 'pi'].includes(selectedProfile.kind))
       throw new ApplicationError(
@@ -1834,58 +2413,177 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       )
     )
       throw new ApplicationError('invalid_request', 'Model is unavailable for this Runtime');
-    await conversations.selectProfile(
-      context,
-      id,
-      profileId,
-      resolvedModel,
-      ['codex', 'pi'].includes(selectedProfile.kind) ? permission : null,
-      sidechatDefault,
-    );
-    if (previous.purpose === 'history') return (await snapshot(context, id))!;
+    const validateMs = Math.round(performance.now() - startedAt);
+    const selectStartedAt = performance.now();
+    const selectionGen = await serializeSelection(key, async () => {
+      if (closed) throw new ApplicationError('unavailable', 'Conversation runtime closed');
+      await conversations.selectProfile(
+        context,
+        id,
+        profileId,
+        resolvedModel,
+        ['codex', 'pi'].includes(selectedProfile.kind) ? permission : null,
+        sidechatDefault,
+      );
+      const nextGen = invalidateBackgroundOpening(key);
+      // Main conversation selection updates the shared agent profile/permission; also invalidate
+      // any in-flight background prewarms for other conversations (e.g. goals) in the same scope.
+      if (previous.purpose !== 'goal' && previous.purpose !== 'history') {
+        const scopePrefix = '[' + JSON.stringify(dataScopeKey(context.scope)) + ',';
+        const peerKeys = new Set<string>();
+        for (const k of openings.keys()) {
+          if (k !== key && k.startsWith(scopePrefix)) peerKeys.add(k);
+        }
+        for (const k of generations.keys()) {
+          if (k !== key && k.startsWith(scopePrefix)) peerKeys.add(k);
+        }
+        for (const peerKey of peerKeys) {
+          invalidateBackgroundOpening(peerKey);
+        }
+      }
+      return nextGen;
+    });
+    const selectMs = Math.round(performance.now() - selectStartedAt);
+    if (previous.purpose === 'history') {
+      runtimeLog.info('conversation.select_runtime', {
+        profileKind: selectedProfile.kind,
+        purpose: 'history',
+        deferred: true,
+        prewarmed: false,
+        sameSelection: false,
+        validateMs,
+        selectMs,
+        totalMs: Math.round(performance.now() - startedAt),
+      });
+      return (await snapshot(context, id))!;
+    }
     reportRuntimeSelection(context, profileId);
     if (
       (selectedProfile.kind === 'pi' && !effectiveModel) ||
       (selectedProfile.kind === 'codex' && model === null)
-    )
+    ) {
+      runtimeLog.info('conversation.select_runtime', {
+        profileKind: selectedProfile.kind,
+        purpose: previous.purpose ?? 'main',
+        deferred: true,
+        prewarmed: false,
+        sameSelection: false,
+        validateMs,
+        selectMs,
+        totalMs: Math.round(performance.now() - startedAt),
+      });
       return (await snapshot(context, id))!;
+    }
     await conversations.resume(context);
-    const selected = await conversations.get(context, id);
-    const current = live.get(identity(context, id));
-    const sameSelection =
-      current?.view.profileId === profileId &&
-      current.adapter.isCurrent?.() !== false &&
-      current.principalId === context.principalId &&
-      current.view.model?.id === selected.runtimeModel?.id &&
-      current.view.model?.provider === selected.runtimeModel?.provider &&
-      current.view.model?.reasoningEffort === selected.runtimeModel?.reasoningEffort &&
-      current.view.permission === (selected.runtimePermission ?? selectedProfile.defaultPermission);
-    if (sameSelection) return (await snapshot(context, id))!;
     const state = await conversations.runtimeState(context, id, {
       messageLimitIfIdle: recoveryMessageLimit,
     });
-    if (!state.turns.length) {
-      const conversation = state.conversations[0]!;
-      const messages = state.messages;
-      try {
-        const pack = await compiler.compile(context, {
-          conversation,
-          messages,
-          trigger: {
-            messageId: randomUUID(),
-            conversationId: id,
-            seq: messages.at(-1)?.seq ?? 0,
-            text: '',
-            role: 'system',
-            createdAt: now(),
-          },
-        });
-        await open(context, id, profileId, pack);
-      } catch (error) {
-        reportError(context, selectedProfile.kind, 'conversation.initialize', error);
-        throw error;
-      }
+    const conversation = state.conversations[0];
+    const current = live.get(key);
+    const sameSelection =
+      Boolean(conversation) &&
+      current?.view.profileId === profileId &&
+      current.adapter.isCurrent?.() !== false &&
+      current.principalId === context.principalId &&
+      current.view.model?.id === conversation!.runtimeModel?.id &&
+      current.view.model?.provider === conversation!.runtimeModel?.provider &&
+      current.view.model?.reasoningEffort === conversation!.runtimeModel?.reasoningEffort &&
+      current.view.permission ===
+        (conversation!.runtimePermission ?? selectedProfile.defaultPermission);
+    if (sameSelection) {
+      runtimeLog.info('conversation.select_runtime', {
+        profileKind: selectedProfile.kind,
+        purpose: previous.purpose ?? 'main',
+        deferred: false,
+        prewarmed: false,
+        sameSelection: true,
+        validateMs,
+        selectMs,
+        totalMs: Math.round(performance.now() - startedAt),
+      });
+      return (await snapshot(context, id))!;
     }
+    // Preserve in-place model updates (e.g., Codex/Pi same-provider model or reasoning-effort switch)
+    // instead of prewarming a brand-new native session and closing the reusable one.
+    const canInPlaceModelUpdate =
+      Boolean(conversation) &&
+      current?.view.profileId === profileId &&
+      current.adapter.isCurrent?.() !== false &&
+      !current.unconfirmedRunId &&
+      !current.promptUpdateUnconfirmed &&
+      current.principalId === context.principalId &&
+      current.view.permission ===
+        (conversation!.runtimePermission ?? selectedProfile.defaultPermission) &&
+      current.view.model?.provider === conversation!.runtimeModel?.provider &&
+      typeof current.adapter.updateSessionModel === 'function';
+    let prewarmed = false;
+    if (
+      conversation &&
+      !canInPlaceModelUpdate &&
+      !state.turns.length &&
+      !closed &&
+      !closingStarted &&
+      generations.get(key) === selectionGen &&
+      conversation.runtimeProfileId === profileId &&
+      conversation.purpose !== 'history'
+    ) {
+      const messages = state.messages;
+      const expectedSelection: ExpectedSelection = {
+        profileId,
+        ...(conversation.runtimeModel ? { model: structuredClone(conversation.runtimeModel) } : {}),
+        ...(conversation.runtimePermission ? { permission: conversation.runtimePermission } : {}),
+      };
+      prewarmed = true;
+      const prewarmId = `${key}#${selectionGen}`;
+      const prewarmStartedAt = performance.now();
+      const prewarm = (async () => {
+        try {
+          if (closed || closingStarted || generations.get(key) !== selectionGen) return;
+          const pack = await compiler.compile(context, {
+            conversation,
+            messages,
+            trigger: {
+              messageId: randomUUID(),
+              conversationId: id,
+              seq: messages.at(-1)?.seq ?? 0,
+              text: '',
+              role: 'system',
+              createdAt: now(),
+            },
+          });
+          if (closed || closingStarted || generations.get(key) !== selectionGen) return;
+          await open(context, id, profileId, pack, undefined, {
+            expectedGeneration: selectionGen,
+            expectedSelection,
+            conversation,
+          });
+        } catch (error) {
+          if (error === stalePrewarmAbort || isRevisionConflict(error)) return;
+          reportError(context, selectedProfile.kind, 'conversation.initialize', error);
+          runtimeLog.warn('conversation.select_runtime.prewarm', {
+            profileKind: selectedProfile.kind,
+            elapsedMs: Math.round(performance.now() - prewarmStartedAt),
+            outcome: 'error',
+            errorType: error instanceof Error ? error.name : 'Unknown',
+          });
+        }
+      })();
+      const trackedPrewarm = prewarm.finally(() => {
+        if (prewarms.get(prewarmId) === trackedPrewarm) prewarms.delete(prewarmId);
+      });
+      void trackedPrewarm.catch(() => {});
+      prewarms.set(prewarmId, trackedPrewarm);
+    }
+    runtimeLog.info('conversation.select_runtime', {
+      profileKind: selectedProfile.kind,
+      purpose: previous.purpose ?? 'main',
+      deferred: false,
+      prewarmed,
+      sameSelection: false,
+      validateMs,
+      selectMs,
+      totalMs: Math.round(performance.now() - startedAt),
+    });
     return (await snapshot(context, id))!;
   }
   async function quotedInput(
@@ -2264,17 +2962,39 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       if (!turn?.runId) throw new ApplicationError('conflict', 'No pending approval');
       await port.respondApproval!(context, turn.runId, approvalId, decision);
     },
-    async close() {
+    close: () => closeRuntime(),
+  });
+  function closeRuntime(options?: { onActiveTurnsDrained?: () => void }) {
+    beginClose();
+    return (closing ??= (async () => {
       await conversations.close();
       await execution.close();
-    },
-  });
+      closed = true;
+      if (prewarms.size > 0 || openings.size > 0) options?.onActiveTurnsDrained?.();
+      while (prewarms.size > 0 || openings.size > 0) {
+        await Promise.allSettled([
+          ...prewarms.values(),
+          ...[...openings.values()].map((entry) => entry.promise),
+        ]);
+      }
+    })());
+  }
+  function beginClose() {
+    closingStarted = true;
+    for (const [k, entry] of openings) {
+      if (entry.background) {
+        openings.delete(k);
+        entry.cancel?.();
+      }
+    }
+  }
   return {
     conversations,
     chat,
     execution: port,
     tryPauseForRestart: (isIdle: () => boolean) =>
       conversations.tryPauseDispatch(() => execution.isIdle() && isIdle()),
-    close: () => chat.close(),
+    beginClose,
+    close: closeRuntime,
   };
 }

@@ -324,6 +324,39 @@ enum InstalledError: LocalizedError {
     func decisionDefaults() throws -> InstalledSettings.Decision {
         try JSONDecoder().decode(DesktopDefaults.self, from: Data(contentsOf: resources.appendingPathComponent("desktop-defaults.json"))).decision
     }
+    private func validatedCompileCachePath() -> String? {
+        let runtimeDir = directory.appendingPathComponent(".runtime")
+        let cacheDir = runtimeDir.appendingPathComponent("node-compile-cache")
+        let uid = getuid()
+        func isSafePrivateDirectory(_ path: String) -> Bool {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return false }
+            return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == uid && (st.st_mode & 0o077) == 0
+        }
+        let fm = FileManager.default
+        // Create and validate .runtime before creating node-compile-cache so createDirectory
+        // cannot traverse a pre-existing symlinked or world-writable .runtime directory.
+        do {
+            try fm.createDirectory(at: runtimeDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return nil
+        }
+        guard isSafePrivateDirectory(runtimeDir.path) else { return nil }
+        do {
+            try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return nil
+        }
+        guard isSafePrivateDirectory(cacheDir.path) else { return nil }
+        return cacheDir.path
+    }
+    private func nodeEnvironment() throws -> [String: String] {
+        var env = try commandEnvironment()
+        if env["NODE_COMPILE_CACHE"] == nil, let cachePath = validatedCompileCachePath() {
+            env["NODE_COMPILE_CACHE"] = cachePath
+        }
+        return env
+    }
     private func codexEnvironment(isolated: Bool) throws -> [String: String] {
         var env = try commandEnvironment()
         if isolated { env["CODEX_HOME"] = directory.appendingPathComponent("codex-home").path }
@@ -458,7 +491,7 @@ enum InstalledError: LocalizedError {
     private func host(_ command: String, input: Data? = nil, timeoutSeconds: Int = 40, onLaunch: (@MainActor () -> Void)? = nil, onOutputLine: (@MainActor (String) -> Void)? = nil) async throws -> Data {
         let args = [resources.appendingPathComponent("app/dist/desktop.js").path, command, directory.path, resources.path]
         let result = try await DesktopCommand.command(resources.appendingPathComponent("bin/node").path, args,
-            env: try commandEnvironment(), input: input, mergeError: false, timeoutSeconds: timeoutSeconds, onLaunch: onLaunch, onOutputLine: onOutputLine)
+            env: try nodeEnvironment(), input: input, mergeError: false, timeoutSeconds: timeoutSeconds, onLaunch: onLaunch, onOutputLine: onOutputLine)
         guard result.code == 0 else {
             if result.output.contains("desktop_decision_token_required") {
                 throw InstalledError.message(DesktopLanguage.text("请填写当前判断模型的 Token；切换服务后需要重新填写。", "Enter a token for the current decision model. Enter it again after changing services."))
@@ -500,7 +533,7 @@ enum InstalledError: LocalizedError {
         lifetimePipe = lifetime
         do {
             let started = ContinuousClock.now
-            var launchEnvironment = try commandEnvironment()
+            var launchEnvironment = try nodeEnvironment()
             launchEnvironment["HH_DESKTOP_START_STARTED_AT"] = String(Int64(Date().timeIntervalSince1970 * 1000))
             process.environment = launchEnvironment
             try process.run(); child = process
